@@ -49,7 +49,7 @@ def change(conn, action, args):
             text = args.get('summary', '').strip()
             # Normalize only for detection: changing URL characters can change the target.
             normalized = unicodedata.normalize('NFKC', text).casefold()
-            require(text and normalized.isprintable() and 'scheduled_until' not in normalized,
+            require(text and text.isprintable() and 'scheduled_until' not in normalized,
                     'Use a nonempty printable summary without wake markers')
             require(task.completion_contract in (None, 'local-only'), 'Publication contract requires separate verification')
             # Native completion recalculates readiness across the board.

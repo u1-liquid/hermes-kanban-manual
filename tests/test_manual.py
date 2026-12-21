@@ -99,7 +99,7 @@ class Board(unittest.TestCase):
 
     def test_evidence(self):
         r=self.act('start')['run_id']
-        for text in ('', '   ', 'bad\x00text', 'SCHEDULED_UNTIL=2099-01-01',
+        for text in ('', '   ', 'bad\x00text', '確認\u00a0済み', 'SCHEDULED_UNTIL=2099-01-01',
                      'https://example.org/ Ｓｃｈｅｄｕｌｅｄ＿Ｕｎｔｉｌ=2099-01-01'):
             self.assertFalse(self.act('finish',run_id=r,summary=text)['ok'])
         self.assertEqual(self.task().status,'running')

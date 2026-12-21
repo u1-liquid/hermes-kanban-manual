@@ -46,10 +46,11 @@ def change(conn, action, args):
             require(schedule_task(conn, key, reason='Manual pause', expected_run_id=run), 'Pause failed')
             expected = 'scheduled'
         else:
-            text = unicodedata.normalize('NFKC', args.get('summary', '')).replace('。', ' ').strip()
-            require(text and re.fullmatch(r'[\w #/、,()（）+!-]+', text) and '//' not in text
-                    and 'scheduled_until' not in text.lower(),
-                    'Use plain evidence without links, dots, colons or wake markers')
+            text = args.get('summary', '').strip()
+            # Normalize only for detection: changing URL characters can change the target.
+            normalized = unicodedata.normalize('NFKC', text).casefold()
+            require(text and text.isprintable() and 'scheduled_until' not in normalized,
+                    'Use a nonempty printable summary without wake markers')
             require(task.completion_contract in (None, 'local-only'), 'Publication contract requires separate verification')
             # Native completion recalculates readiness across the board.
             require(not db.child_ids(conn, key) and not any(t.status in ('todo', 'blocked') or t.scheduled_until is not None for t in db.list_tasks(conn)), 'Check dependent or timed cards before native completion')
@@ -85,7 +86,7 @@ def handle(action, args, **kwargs):
 
 
 def register(ctx):
-    for action, note in [('start', 'ready to running'), ('pause', 'running to indefinite scheduled'), ('resume', 'indefinite scheduled to running'), ('finish', 'verified running work to done; plain summary without URLs, dots or colons')]:
+    for action, note in [('start', 'ready to running'), ('pause', 'running to indefinite scheduled'), ('resume', 'indefinite scheduled to running'), ('finish', 'verified running work to done; URLs allowed in printable summaries, no wake markers')]:
         name = 'kanban_' + action
         description = 'Record own manual work only; never starts a worker: ' + note
         fields = {'board': {'type': 'string'}, 'task_id': {'type': 'string'}}

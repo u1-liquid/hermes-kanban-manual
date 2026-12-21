@@ -1,0 +1,60 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Native tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HERMES_DISABLE_LAZY_INSTALLS: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Checkout Hermes host
+        uses: actions/checkout@v7
+        with:
+          repository: NousResearch/hermes-agent
+          ref: a6a705983d77be85fa50121eb5f7768f4f6c321d
+          path: .host-staging
+          persist-credentials: false
+
+      - name: Prepare isolated test environment
+        env:
+          TEST_ROOT: ${{ runner.temp }}/kanban-manual
+        run: |
+          mkdir -p "$TEST_ROOT/home" "$TEST_ROOT/hermes" "$TEST_ROOT/runtime" "$TEST_ROOT/tmp"
+          mv .host-staging "$TEST_ROOT/host"
+          python -m venv "$TEST_ROOT/venv"
+          "$TEST_ROOT/venv/bin/python" -m pip install -r requirements-dev.txt
+          {
+            printf 'TEST_ROOT=%s\n' "$TEST_ROOT"
+            printf 'HOME=%s\n' "$TEST_ROOT/home"
+            printf 'HERMES_HOME=%s\n' "$TEST_ROOT/hermes"
+            printf 'HERMES_RUNTIME_DIR=%s\n' "$TEST_ROOT/runtime"
+            printf 'TMPDIR=%s\n' "$TEST_ROOT/tmp"
+            printf 'PYTHONPATH=%s\n' "$TEST_ROOT/host"
+          } >> "$GITHUB_ENV"
+
+      - name: Run unit tests
+        run: |
+          "$TEST_ROOT/venv/bin/python" -m unittest discover -s tests -p test_manual.py -v
+
+      - name: Validate plugin
+        run: |
+          "$TEST_ROOT/venv/bin/python" -m hermes_cli.main plugins validate . --json

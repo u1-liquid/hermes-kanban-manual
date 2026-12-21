@@ -1,0 +1,4 @@
+name: hermes-kanban-manual
+version: 0.1.0
+description: Record explicit Kanban transitions without starting workers.
+provides_tools: [kanban_start, kanban_pause, kanban_resume, kanban_finish]

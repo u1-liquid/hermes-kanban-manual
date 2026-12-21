@@ -38,7 +38,7 @@ Start a fresh session with the Kanban toolset enabled. Use the profile assigned 
 - `kanban_start`: mark a ready card as running. Save the returned `run_id`.
 - `kanban_pause`: pass the current `run_id` to park the card without a wake deadline. This does not stop a process.
 - `kanban_resume`: resume an indefinitely scheduled card and save the new `run_id`. If interrupted between unblocking and claiming, check whether the card is ready before using `kanban_start`.
-- `kanban_finish`: pass the current `run_id` and a plain `summary` such as `Verified owner/repo#123`. Avoid URLs, dots and colons. Only finish verified work.
+- `kanban_finish`: pass the current `run_id` and a nonempty, printable, single-line `summary`. URLs and Markdown links are allowed. Do not include `SCHEDULED_UNTIL` wake markers. Distinguish references from delivered PRs. Links do not replace required checks. Only finish verified work.
 
 Native claims still have an expiry timestamp. These tools do not renew claims or monitor processes. They reject managed workflows, goal mode and timed waits. Finish also rejects publication contracts, child links, or boards with pending todo, blocked or timed cards because native completion recalculates readiness across the board. Inspect the board on errors rather than forcing a transition.
 

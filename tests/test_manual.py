@@ -64,10 +64,22 @@ class Board(unittest.TestCase):
             self.assertEqual(self.task().status, 'running')
             self.assertTrue(self.act('pause', run_id=r)['ok'])
 
-    def test_safe_summary(self):
+    def test_finish_preserves_links_and_unicode(self):
         r = self.act('start')['run_id']
-        self.assertFalse(self.act('finish', run_id=r, summary='[relative](/x)')['ok'])
-        self.assertTrue(self.act('finish', run_id=r, summary='確認済み。owner/repo#123')['ok'])
+        text = ('確認済み。owner/repo#123 参考: https://github.com/example/repo/pull/123 '
+                '[details](https://example.org/Ａ?x=a%20b&y=2#notes) [relative](/x) example.com/path')
+        result = self.act('finish', run_id=r, summary=text)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(self.task().result, text)
+        self.assertEqual(db.list_runs(self.conn, self.t)[0].summary, text)
+
+    def test_reference_link_cannot_satisfy_publication_contract(self):
+        self.t = db.create_task(self.conn, title='publication', assignee=self.owner,
+                                board='personal', tenant='personal', completion_contract='example/repo')
+        r = self.act('start')['run_id']
+        result = self.act('finish', run_id=r, summary='Reference: https://github.com/example/repo/pull/123')
+        self.assertIn('Publication contract', result['error'])
+        self.assertEqual(self.task().status, 'running')
 
     def test_lock(self):
         with (db.kanban_home()/'kanban'/'.dispatcher.lock').open('a') as lock:
@@ -87,7 +99,8 @@ class Board(unittest.TestCase):
 
     def test_evidence(self):
         r=self.act('start')['run_id']
-        for text in ('','[details](https://example.org)','example.com/path','SCHEDULED_UNTIL=2099-01-01'):
+        for text in ('', '   ', 'bad\x00text', 'SCHEDULED_UNTIL=2099-01-01',
+                     'https://example.org/ Ｓｃｈｅｄｕｌｅｄ＿Ｕｎｔｉｌ=2099-01-01'):
             self.assertFalse(self.act('finish',run_id=r,summary=text)['ok'])
         self.assertEqual(self.task().status,'running')
 

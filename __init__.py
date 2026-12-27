@@ -1,6 +1,7 @@
-"""Explicit lifecycle operations for Gateway-owned cards. No dispatch loop."""
+"""Explicit lifecycle operations for Gateway-owned cards and separable H1/activity/scan wiring. No dispatch loop."""
 import fcntl
 import json
+import logging
 import os
 import re
 import unicodedata
@@ -11,6 +12,10 @@ from hermes_cli.config import load_config_readonly
 from hermes_cli.kanban_db_connect import connect_closing
 from hermes_cli.kanban_db_schedule import schedule_task
 from hermes_cli.profiles import current_profile_name
+
+_BOARD_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_TASK_ID_RE = re.compile(r"^t_[a-f0-9]+$")
+_logger = logging.getLogger(__name__)
 
 
 class Refused(Exception):
@@ -60,15 +65,24 @@ def change(conn, action, args):
     require(after.status == expected and after.assignee == owner and not after.worker_pid, 'Readback mismatch')
     if expected == 'running':
         require(after.claim_lock == token and after.current_run_id == claimed.current_run_id, 'Run changed')
+        run_row = db.get_run(conn, after.current_run_id)
+        require(
+            run_row is not None
+            and run_row.status == 'running'
+            and run_row.ended_at is None
+            and run_row.profile == owner,
+            'Run readback mismatch',
+        )
     else:
         require(not after.current_run_id and after.scheduled_until is None, 'Unexpected active run or timer')
     return dict(ok=True, board=args['board'], task_id=key, status=after.status, run_id=after.current_run_id)
 
 
 def handle(action, args, **kwargs):
+    del kwargs
     try:
         board = args.get('board', '')
-        require(board != 'default' and re.fullmatch('[a-z0-9][a-z0-9_-]*', board) and re.fullmatch('t_[a-f0-9]+', args.get('task_id', '')), 'Explicit named board and task required')
+        require(board != 'default' and _BOARD_RE.fullmatch(board) and _TASK_ID_RE.fullmatch(args.get('task_id', '')), 'Explicit named board and task required')
         require(not os.getenv('HERMES_KANBAN_TASK') and not os.getenv('HERMES_KANBAN_DB'), 'Worker or DB override')
         config = load_config_readonly().get('kanban', {})
         require(config.get('dispatch_in_gateway') is False and config.get('reconcile_orphans') is False, 'Disable dispatch and orphan reconciliation first')
@@ -76,7 +90,8 @@ def handle(action, args, **kwargs):
         with (db.kanban_home() / 'kanban' / '.dispatcher.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with connect_closing(board=board) as conn:
-                return json.dumps(change(conn, action, args))
+                result = change(conn, action, args)
+        return json.dumps(result)
     except BlockingIOError:
         return json.dumps(dict(ok=False, error='Dispatcher or another operation holds lock'))
     except Refused as error:
@@ -96,3 +111,12 @@ def register(ctx):
             fields['summary'] = {'type': 'string'}
         schema = dict(name=name, description=description, parameters=dict(type='object', properties=fields, required=list(fields), additionalProperties=False))
         ctx.register_tool(name=name, toolset='kanban', handler=partial(handle, action), description=description, schema=schema)
+    offline_runtime = None
+    try:
+        from .host_driver import wire_host_driver
+        registration = wire_host_driver(ctx)
+        offline_runtime = registration.tool_runtime
+    except Exception:
+        _logger.exception("Host driver wiring failed during register")
+    from .watchdog import register_h1_tools
+    register_h1_tools(ctx, offline_runtime=offline_runtime, register_unload=False)

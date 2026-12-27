@@ -192,14 +192,84 @@ class TestEvidenceContractAndProgress(unittest.TestCase):
         self.assertEqual(res_900.episode.last_novel_progress_comment_id, 10)
         self.assertEqual(res_900.episode, res_1200.episode)
 
+    def test_opaque_nonblank_safe_progress_payload_earns_credit_and_dedups_whitespace(self):
+        # Explicit current-owner/current-run non-blank safe payload is opaque and earns credit
+        # without requiring artifact/verb/outcome prose patterns.
+        first = make_comment(10, "[manual-progress run=241] checkpoint alpha", created_at=BASE_TS + 200)
+        snap_first = make_snapshot(comments=(first,))
+
+        res_healthy = cp.evaluate_card_predicate(snap_first, now_ts=BASE_TS + 1099, approved_scopes=DEFAULT_SCOPES)
+        self.assertFalse(res_healthy.eligible)
+        self.assertEqual(res_healthy.reason, "healthy_within_threshold")
+        self.assertEqual(res_healthy.anchor_ts, BASE_TS + 200)
+
+        baseline = cp.evaluate_card_predicate(snap_first, now_ts=BASE_TS + 1100, approved_scopes=DEFAULT_SCOPES)
+        self.assertTrue(baseline.eligible)
+        self.assertEqual(baseline.anchor_ts, BASE_TS + 200)
+        self.assertEqual(baseline.episode.last_novel_progress_comment_id, 10)
+
+        # Equivalent replay (NFKC, casefold, whitespace differences) does not refresh clock or episode.
+        replays = (
+            "checkpoint alpha",
+            "CHECKPOINT   ALPHA",
+            "  checkpoint\t\nalpha ",
+            "ｃｈｅｃｋｐｏｉｎｔ ａｌｐｈａ",
+        )
+        for replay in replays:
+            with self.subTest(replay=replay):
+                snap_replay = make_snapshot(
+                    comments=(
+                        first,
+                        make_comment(11, f"[manual-progress run=241] {replay}", created_at=BASE_TS + 900),
+                    )
+                )
+                res_replay = cp.evaluate_card_predicate(snap_replay, now_ts=BASE_TS + 1100, approved_scopes=DEFAULT_SCOPES)
+                self.assertTrue(res_replay.eligible)
+                self.assertEqual(res_replay.anchor_ts, BASE_TS + 200)
+                self.assertEqual(res_replay.episode.last_novel_progress_comment_id, 10)
+                self.assertEqual(res_replay.episode.key, baseline.episode.key)
+
+        # Changed opaque payload earns credit, refreshes clock, and rearms a distinct episode.
+        for changed in ("checkpoint beta", "checkpoint alpha!", "調査メモを更新"):
+            with self.subTest(changed=changed):
+                snap_changed = make_snapshot(
+                    comments=(
+                        first,
+                        make_comment(12, f"[manual-progress run=241] {changed}", created_at=BASE_TS + 900),
+                    )
+                )
+                res_changed_healthy = cp.evaluate_card_predicate(
+                    snap_changed, now_ts=BASE_TS + 1799, approved_scopes=DEFAULT_SCOPES
+                )
+                self.assertFalse(res_changed_healthy.eligible)
+                self.assertEqual(res_changed_healthy.reason, "healthy_within_threshold")
+                self.assertEqual(res_changed_healthy.anchor_ts, BASE_TS + 900)
+
+                res_changed_due = cp.evaluate_card_predicate(
+                    snap_changed, now_ts=BASE_TS + 1800, approved_scopes=DEFAULT_SCOPES
+                )
+                self.assertTrue(res_changed_due.eligible)
+                self.assertEqual(res_changed_due.anchor_ts, BASE_TS + 900)
+                self.assertEqual(res_changed_due.episode.last_novel_progress_comment_id, 12)
+                self.assertNotEqual(res_changed_due.episode.key, baseline.episode.key)
+
+        # Direct normalize_progress_evidence boundary checks.
+        self.assertEqual(cp.normalize_progress_evidence("  Step\t１\nDone "), "step 1 done")
+        self.assertIsNone(cp.normalize_progress_evidence(""))
+        self.assertIsNone(cp.normalize_progress_evidence("  \t\n\u3000 "))
+        self.assertIsNone(cp.normalize_progress_evidence("ok\x00bad"))
+        self.assertIsNone(cp.normalize_progress_evidence("ok\x1b[31m"))
+        self.assertIsNone(cp.normalize_progress_evidence("ok [manual-wait run=241 hold]"))
+        self.assertIsNone(cp.normalize_progress_evidence(None))  # type: ignore[arg-type]
+
     def test_replay_dedup_across_whole_run_including_nfkc_casefold_and_japanese(self):
         comments = (
             make_comment(10, "[manual-progress run=241] カード述語を実装しテスト12件通過", created_at=BASE_TS + 200),
             make_comment(11, "[manual-progress run=241] wrote tests/test_card_predicate.py", created_at=BASE_TS + 500),
-            # Half-width katakana + full-width digits NFKC replay of comment 10 across whole run.
-            make_comment(12, "[manual-progress run=241] ｶｰﾄﾞ述語を実装しﾃｽﾄ１２件通過！", created_at=BASE_TS + 1100),
-            # Case/punctuation/timestamp-bumped replay of comment 11.
-            make_comment(13, "[manual-progress run=241] WROTE tests/test_card_predicate.py 2026-12-23T03:20:00Z", created_at=BASE_TS + 1300),
+            # Half-width katakana + full-width digits + whitespace NFKC replay of comment 10 across whole run.
+            make_comment(12, "[manual-progress run=241]   ｶｰﾄﾞ述語を実装しﾃｽﾄ１２件通過\t ", created_at=BASE_TS + 1100),
+            # Casefold + whitespace replay of comment 11.
+            make_comment(13, "[manual-progress run=241] WROTE\n  tests/test_card_predicate.py ", created_at=BASE_TS + 1300),
         )
         snap = make_snapshot(comments=comments)
 
@@ -209,44 +279,31 @@ class TestEvidenceContractAndProgress(unittest.TestCase):
         self.assertEqual(res_due.anchor_ts, BASE_TS + 500)
         self.assertEqual(res_due.episode.last_novel_progress_comment_id, 11)
 
-    def test_non_evidence_payloads_rejected_and_do_not_reset(self):
-        non_evidence_bodies = [
-            "[manual-progress run=241] ACK",
-            "[manual-progress run=241] ok",
-            "[manual-progress run=241] 了解",
-            "[manual-progress run=241] 承知しました",
-            "[manual-progress run=241] 確認しました",
-            "[manual-progress run=241] heartbeat",
-            "[manual-progress run=241] ping",
-            "[manual-progress run=241] keep alive",
-            "[manual-progress run=241] ハートビート",
-            "[manual-progress run=241] 生存確認",
-            "[manual-progress run=241] watchdog reminder #3",
-            "[manual-progress run=241] リマインダー",
-            "[manual-progress run=241] still running",
-            "[manual-progress run=241] 作業中",
-            "[manual-progress run=241] 2026-12-23T03:15:00Z",
-            "[manual-progress run=241] 2026-12-23 03:15:00 UTC",
-            "[manual-progress run=241] 2026年12月23日 12時15分",
-            "[manual-progress run=241] 1700000900",
-            "[manual-progress run=241] ts=1700000900",
-            "[manual-progress run=241] ACK 2026-12-23T03:15:00Z",
-            "[manual-progress run=241] heartbeat ts=1700000900",
-            "[manual-progress run=241] 了解 2026年12月23日 12時00分",
+    def test_ordinary_comments_heartbeats_wrong_owner_run_and_unsafe_markers_do_not_credit(self):
+        non_credit_bodies = [
+            "ordinary comment without marker",
+            "built binary.out",
+            "still running",
+            "[manual-heartbeat run=241] alive",
+            "[manual-reminder run=241] check",
+            "[manual-progress run=241]    ",
+            "[manual-progress run=241]\n\t\u3000",
             "[manual-progress run=241] [manual-heartbeat run=241] alive",
             "[manual-progress run=241] [manual-reminder run=241] check",
             "[manual-progress run=241] wrote file\x00bad",
-            "note: [manual-progress run=241] unanchored artifact.json",
-            "[manual-progress run=999] wrong run artifact.json",
+            "[manual-progress run=241] wrote file\x07bell",
+            "[manual-progress run=241] \x1b[31mcolored",
+            "note: [manual-progress run=241] unanchored checkpoint",
+            "[manual-progress run=999] wrong run checkpoint",
         ]
         comments = []
-        for idx, body in enumerate(non_evidence_bodies, start=1):
+        for idx, body in enumerate(non_credit_bodies, start=1):
             comments.append(make_comment(idx, body, created_at=BASE_TS + 10 * idx))
         # Also include a non-owner progress comment.
         comments.append(
             make_comment(
                 len(comments) + 1,
-                "[manual-progress run=241] non-owner wrote artifact.json",
+                "[manual-progress run=241] non-owner checkpoint",
                 created_at=BASE_TS + 800,
                 author="other_agent",
             )
@@ -258,7 +315,7 @@ class TestEvidenceContractAndProgress(unittest.TestCase):
         self.assertEqual(res.episode.last_novel_progress_comment_id, 0)
 
     def test_callback_progress_vs_lost_callback(self):
-        # Callback landed and owner recorded artifact evidence -> healthy at +1000, stale again at +1700.
+        # Callback landed and owner recorded explicit progress marker -> healthy at +1000, stale again at +1700.
         with_callback = make_snapshot(
             comments=(
                 make_comment(
@@ -276,10 +333,11 @@ class TestEvidenceContractAndProgress(unittest.TestCase):
         self.assertTrue(res_rearmed.eligible)
         self.assertEqual(res_rearmed.episode.last_novel_progress_comment_id, 42)
 
-        # Lost callback (only heartbeat/silence) -> due at +900 with comment ID 0.
+        # Lost callback (only heartbeat marker / ordinary comment) -> due at +900 with comment ID 0.
         lost_callback = make_snapshot(
             comments=(
-                make_comment(43, "[manual-progress run=241] still running", created_at=BASE_TS + 800),
+                make_comment(43, "[manual-heartbeat run=241] alive", created_at=BASE_TS + 700),
+                make_comment(44, "still running", created_at=BASE_TS + 800),
             )
         )
         res_lost = cp.evaluate_card_predicate(lost_callback, now_ts=BASE_TS + 900, approved_scopes=DEFAULT_SCOPES)
@@ -717,8 +775,8 @@ class TestOwnerRunChangeAndRestartStability(unittest.TestCase):
             runs=(make_run(source=None),),
             comments=(
                 make_comment(55, "[manual-progress run=241] verified diff sha256=abcd1234", created_at=BASE_TS + 300),
-                make_comment(56, "[manual-progress run=241] heartbeat 2026-12-23T03:00:00Z", created_at=BASE_TS + 900),
-                make_comment(57, "[manual-progress run=241] VERIFIED DIFF sha256=abcd1234!", created_at=BASE_TS + 1000),
+                make_comment(56, "[manual-heartbeat run=241] alive", created_at=BASE_TS + 900),
+                make_comment(57, "[manual-progress run=241] VERIFIED   DIFF\nsha256=abcd1234", created_at=BASE_TS + 1000),
                 make_comment(58, "[manual-wait run=241 hold] temporary pause", created_at=BASE_TS + 1100),
                 make_comment(59, "[manual-release run=241] resumed", created_at=BASE_TS + 1500),
             ),
@@ -731,165 +789,11 @@ class TestOwnerRunChangeAndRestartStability(unittest.TestCase):
         self.assertEqual(res_after.episode.key, res_before.episode.key)
 
 
-class TestC2EvidenceContractAndFailClosedRegressions(unittest.TestCase):
+class TestFailClosedAndNestedMarkerRegressions(unittest.TestCase):
     def _make_run7_snapshot(self, *, comments=(), **overrides):
         task = overrides.pop("task", make_task(current_run_id=7))
         runs = overrides.pop("runs", (make_run(id=7),))
         return make_snapshot(task=task, runs=runs, comments=comments, **overrides)
-
-    def test_chatter_and_numbered_heartbeat_payloads_do_not_postpone_or_rearm(self):
-        baseline = cp.evaluate_card_predicate(
-            self._make_run7_snapshot(),
-            now_ts=BASE_TS + 900,
-            approved_scopes=DEFAULT_SCOPES,
-        )
-        self.assertTrue(baseline.eligible)
-
-        # Each non-outcome chatter payload at +800 must neither postpone +900 eligibility nor rearm.
-        chatter_payloads = (
-            "進捗なし",
-            "引き続き作業中です",
-            "still working on it",
-            "No new results yet",
-        )
-        for payload in chatter_payloads:
-            with self.subTest(payload=payload):
-                snap = self._make_run7_snapshot(
-                    comments=(
-                        make_comment(10, f"[manual-progress run=7] {payload}", created_at=BASE_TS + 800),
-                    )
-                )
-                for offset in (900, 1200):
-                    res = cp.evaluate_card_predicate(
-                        snap, now_ts=BASE_TS + offset, approved_scopes=DEFAULT_SCOPES
-                    )
-                    self.assertTrue(res.eligible)
-                    self.assertEqual(res.anchor_ts, BASE_TS)
-                    self.assertEqual(res.episode.last_novel_progress_comment_id, 0)
-                    self.assertEqual(res.episode.key, baseline.episode.key)
-
-        # Repeated numbered Japanese heartbeats must never reset or create a new episode.
-        hb_comments = (
-            make_comment(20, "[manual-progress run=7] ハートビート 1回目", created_at=BASE_TS + 500),
-            make_comment(21, "[manual-progress run=7] ハートビート 2回目", created_at=BASE_TS + 1100),
-            make_comment(22, "[manual-progress run=7] ハートビート 3回目", created_at=BASE_TS + 1700),
-        )
-        for count, offset in ((1, 900), (2, 1200), (3, 1800)):
-            with self.subTest(heartbeats=count, offset=offset):
-                snap = self._make_run7_snapshot(comments=hb_comments[:count])
-                res = cp.evaluate_card_predicate(
-                    snap, now_ts=BASE_TS + offset, approved_scopes=DEFAULT_SCOPES
-                )
-                self.assertTrue(res.eligible)
-                self.assertEqual(res.anchor_ts, BASE_TS)
-                self.assertEqual(res.episode.last_novel_progress_comment_id, 0)
-                self.assertEqual(res.episode.key, baseline.episode.key)
-
-    def test_evidence_metadata_separation_replays_and_nfkc_vs_new_count(self):
-        first = make_comment(10, "[manual-progress run=7] テスト12件通過", created_at=BASE_TS + 100)
-        baseline = cp.evaluate_card_predicate(
-            self._make_run7_snapshot(comments=(first,)),
-            now_ts=BASE_TS + 1200,
-            approved_scopes=DEFAULT_SCOPES,
-        )
-        self.assertTrue(baseline.eligible)
-        self.assertEqual(baseline.anchor_ts, BASE_TS + 100)
-        self.assertEqual(baseline.episode.last_novel_progress_comment_id, 10)
-
-        # Metadata-suffixed and NFKC-equivalent replays at +900 must keep +100 anchor and original ID at +1200.
-        replay_payloads = (
-            "テスト12件通過 ACK",
-            "テスト12件通過 heartbeat #2",
-            "テスト12件通過 12:30",
-            "テスト12件通過12:30",
-            "ﾃｽﾄ１２件通過！",
-        )
-        for payload in replay_payloads:
-            with self.subTest(replay=payload):
-                snap = self._make_run7_snapshot(
-                    comments=(
-                        first,
-                        make_comment(11, f"[manual-progress run=7] {payload}", created_at=BASE_TS + 900),
-                    )
-                )
-                res = cp.evaluate_card_predicate(
-                    snap, now_ts=BASE_TS + 1200, approved_scopes=DEFAULT_SCOPES
-                )
-                self.assertTrue(res.eligible)
-                self.assertEqual(res.anchor_ts, BASE_TS + 100)
-                self.assertEqual(res.episode.last_novel_progress_comment_id, 10)
-                self.assertEqual(res.episode.key, baseline.episode.key)
-
-        # Genuinely new test count at +900 must reset anchor, stay healthy at +1200, and rearm at +1800.
-        snap_new = self._make_run7_snapshot(
-            comments=(
-                first,
-                make_comment(11, "[manual-progress run=7] テスト13件通過", created_at=BASE_TS + 900),
-            )
-        )
-        res_healthy = cp.evaluate_card_predicate(
-            snap_new, now_ts=BASE_TS + 1200, approved_scopes=DEFAULT_SCOPES
-        )
-        self.assertFalse(res_healthy.eligible)
-        self.assertEqual(res_healthy.reason, "healthy_within_threshold")
-        self.assertEqual(res_healthy.anchor_ts, BASE_TS + 900)
-
-        res_due = cp.evaluate_card_predicate(
-            snap_new, now_ts=BASE_TS + 1800, approved_scopes=DEFAULT_SCOPES
-        )
-        self.assertTrue(res_due.eligible)
-        self.assertEqual(res_due.anchor_ts, BASE_TS + 900)
-        self.assertEqual(res_due.episode.last_novel_progress_comment_id, 11)
-        self.assertNotEqual(res_due.episode.key, baseline.episode.key)
-
-    def test_dated_artifact_paths_and_file_line_col_refs_remain_distinct(self):
-        distinct_pairs = (
-            ("生成 reports/2026-01-01.json", "生成 reports/2026-01-02.json"),
-            ("src/app.py:12:30", "src/app.py:13:30"),
-        )
-        for first_payload, second_payload in distinct_pairs:
-            with self.subTest(first=first_payload, second=second_payload):
-                snap = self._make_run7_snapshot(
-                    comments=(
-                        make_comment(10, f"[manual-progress run=7] {first_payload}", created_at=BASE_TS + 100),
-                        make_comment(11, f"[manual-progress run=7] {second_payload}", created_at=BASE_TS + 900),
-                    )
-                )
-                res_healthy = cp.evaluate_card_predicate(
-                    snap, now_ts=BASE_TS + 1200, approved_scopes=DEFAULT_SCOPES
-                )
-                self.assertFalse(res_healthy.eligible)
-                self.assertEqual(res_healthy.reason, "healthy_within_threshold")
-                self.assertEqual(res_healthy.anchor_ts, BASE_TS + 900)
-
-                res_due = cp.evaluate_card_predicate(
-                    snap, now_ts=BASE_TS + 1800, approved_scopes=DEFAULT_SCOPES
-                )
-                self.assertTrue(res_due.eligible)
-                self.assertEqual(res_due.anchor_ts, BASE_TS + 900)
-                self.assertEqual(res_due.episode.last_novel_progress_comment_id, 11)
-
-    def test_distinct_japanese_outcomes_preserved(self):
-        snap = self._make_run7_snapshot(
-            comments=(
-                make_comment(10, "[manual-progress run=7] ビルド成功", created_at=BASE_TS + 100),
-                make_comment(11, "[manual-progress run=7] 認証バグを修正完了", created_at=BASE_TS + 900),
-                make_comment(12, "[manual-progress run=7] 認証バグを修正完了 ACK", created_at=BASE_TS + 1100),
-            )
-        )
-        res_healthy = cp.evaluate_card_predicate(
-            snap, now_ts=BASE_TS + 1200, approved_scopes=DEFAULT_SCOPES
-        )
-        self.assertFalse(res_healthy.eligible)
-        self.assertEqual(res_healthy.reason, "healthy_within_threshold")
-        self.assertEqual(res_healthy.anchor_ts, BASE_TS + 900)
-
-        res_due = cp.evaluate_card_predicate(
-            snap, now_ts=BASE_TS + 1800, approved_scopes=DEFAULT_SCOPES
-        )
-        self.assertTrue(res_due.eligible)
-        self.assertEqual(res_due.anchor_ts, BASE_TS + 900)
-        self.assertEqual(res_due.episode.last_novel_progress_comment_id, 11)
 
     def test_fail_closed_trailing_lf_in_ids_owners_and_board_scope(self):
         # Trailing LF in linked task IDs must fail closed (Python $ matches before trailing LF).
@@ -1063,48 +967,6 @@ class TestC2EvidenceContractAndFailClosedRegressions(unittest.TestCase):
                 self.assertEqual(res.episode.last_novel_progress_comment_id, 0)
 
 
-class TestC3PositiveBoundedEvidenceUnits(unittest.TestCase):
-    def _make_run7_snapshot(self, *, comments=(), **overrides):
-        task = overrides.pop("task", make_task(current_run_id=7))
-        runs = overrides.pop("runs", (make_run(id=7),))
-        return make_snapshot(task=task, runs=runs, comments=comments, **overrides)
-
-    def test_embedded_refs_partial_counts_and_mixed_control_markers_remain_stale(self):
-        baseline = cp.evaluate_card_predicate(
-            self._make_run7_snapshot(),
-            now_ts=BASE_TS + 900,
-            approved_scopes=DEFAULT_SCOPES,
-        )
-        self.assertTrue(baseline.eligible)
-        self.assertEqual(baseline.reason, "eligible_stale")
-        self.assertEqual(baseline.anchor_ts, BASE_TS)
-        self.assertEqual(baseline.episode.last_novel_progress_comment_id, 0)
-
-        non_evidence_payloads = (
-            "still working on src/app.py",
-            "src/app.py を確認中です",
-            "waiting for PR #42",
-            "report.json not generated yet",
-            "テスト12件実行中",
-            "テスト12件通過 [manual-wait run=7 hold]",
-        )
-        for payload in non_evidence_payloads:
-            with self.subTest(payload=payload):
-                snap = self._make_run7_snapshot(
-                    comments=(
-                        make_comment(10, f"[manual-progress run=7] {payload}", created_at=BASE_TS + 800),
-                    )
-                )
-                res = cp.evaluate_card_predicate(
-                    snap, now_ts=BASE_TS + 900, approved_scopes=DEFAULT_SCOPES
-                )
-                self.assertTrue(res.eligible)
-                self.assertEqual(res.reason, "eligible_stale")
-                self.assertIsNone(res.wait_kind)
-                self.assertEqual(res.anchor_ts, BASE_TS)
-                self.assertEqual(res.episode.last_novel_progress_comment_id, 0)
-                self.assertEqual(res.episode.key, baseline.episode.key)
-
     def test_mixed_control_markers_anywhere_rejected_without_granting_control_authority(self):
         baseline = cp.evaluate_card_predicate(
             self._make_run7_snapshot(),
@@ -1171,601 +1033,6 @@ class TestC3PositiveBoundedEvidenceUnits(unittest.TestCase):
         self.assertEqual(res_released.reason, "eligible_stale")
         self.assertEqual(res_released.anchor_ts, BASE_TS)
         self.assertEqual(res_released.episode.last_novel_progress_comment_id, 0)
-
-    def test_canonical_identity_ignores_timestamp_and_incidental_status_suffixes(self):
-        first = make_comment(1, "[manual-progress run=7] テスト12件通過", created_at=BASE_TS + 100)
-        baseline = cp.evaluate_card_predicate(
-            self._make_run7_snapshot(comments=(first,)),
-            now_ts=BASE_TS + 1200,
-            approved_scopes=DEFAULT_SCOPES,
-        )
-        self.assertTrue(baseline.eligible)
-        self.assertEqual(baseline.anchor_ts, BASE_TS + 100)
-        self.assertEqual(baseline.episode.last_novel_progress_comment_id, 1)
-
-        suffixes = (
-            " 12:30.",
-            " 12:30 JST.",
-            " time=12:30",
-            " (作業中)",
-            " 進捗なし",
-            " still working on it",
-        )
-        for suffix in suffixes:
-            snap = self._make_run7_snapshot(
-                comments=(
-                    first,
-                    make_comment(2, f"[manual-progress run=7] テスト12件通過{suffix}", created_at=BASE_TS + 900),
-                )
-            )
-            for offset in (1200, 1800):
-                with self.subTest(suffix=suffix, offset=offset):
-                    res = cp.evaluate_card_predicate(
-                        snap, now_ts=BASE_TS + offset, approved_scopes=DEFAULT_SCOPES
-                    )
-                    self.assertTrue(res.eligible)
-                    self.assertEqual(res.reason, "eligible_stale")
-                    self.assertEqual(res.anchor_ts, BASE_TS + 100)
-                    self.assertEqual(res.episode.last_novel_progress_comment_id, 1)
-                    self.assertEqual(res.episode.key, baseline.episode.key)
-
-    def test_same_evidence_with_and_without_metadata_as_initial_progress(self):
-        bare_first = make_comment(1, "[manual-progress run=7] テスト12件通過", created_at=BASE_TS + 100)
-        baseline = cp.evaluate_card_predicate(
-            self._make_run7_snapshot(comments=(bare_first,)),
-            now_ts=BASE_TS + 1200,
-            approved_scopes=DEFAULT_SCOPES,
-        )
-        self.assertTrue(baseline.eligible)
-        self.assertEqual(baseline.anchor_ts, BASE_TS + 100)
-        self.assertEqual(baseline.episode.last_novel_progress_comment_id, 1)
-
-        suffixes = (
-            " 12:30.",
-            " 12:30 JST.",
-            " time=12:30",
-            " (作業中)",
-            " 進捗なし",
-            " still working on it",
-        )
-        for suffix in suffixes:
-            first_with_meta = make_comment(
-                1, f"[manual-progress run=7] テスト12件通過{suffix}", created_at=BASE_TS + 100
-            )
-            snap_initial = self._make_run7_snapshot(comments=(first_with_meta,))
-            with self.subTest(initial_suffix=suffix):
-                res_healthy = cp.evaluate_card_predicate(
-                    snap_initial, now_ts=BASE_TS + 999, approved_scopes=DEFAULT_SCOPES
-                )
-                self.assertFalse(res_healthy.eligible)
-                self.assertEqual(res_healthy.reason, "healthy_within_threshold")
-                self.assertEqual(res_healthy.anchor_ts, BASE_TS + 100)
-
-                res_due = cp.evaluate_card_predicate(
-                    snap_initial, now_ts=BASE_TS + 1000, approved_scopes=DEFAULT_SCOPES
-                )
-                self.assertTrue(res_due.eligible)
-                self.assertEqual(res_due.reason, "eligible_stale")
-                self.assertEqual(res_due.anchor_ts, BASE_TS + 100)
-                self.assertEqual(res_due.episode.last_novel_progress_comment_id, 1)
-                self.assertEqual(res_due.episode.key, baseline.episode.key)
-
-            snap_then_bare = self._make_run7_snapshot(
-                comments=(
-                    first_with_meta,
-                    make_comment(2, "[manual-progress run=7] テスト12件通過", created_at=BASE_TS + 900),
-                )
-            )
-            for offset in (1200, 1800):
-                with self.subTest(initial_suffix=suffix, replay="bare", offset=offset):
-                    res = cp.evaluate_card_predicate(
-                        snap_then_bare, now_ts=BASE_TS + offset, approved_scopes=DEFAULT_SCOPES
-                    )
-                    self.assertTrue(res.eligible)
-                    self.assertEqual(res.reason, "eligible_stale")
-                    self.assertEqual(res.anchor_ts, BASE_TS + 100)
-                    self.assertEqual(res.episode.last_novel_progress_comment_id, 1)
-                    self.assertEqual(res.episode.key, baseline.episode.key)
-
-    def test_completed_outcomes_preserved_alongside_incidental_status(self):
-        pairs = (
-            ("generated report.json", "generated report.json (作業中)"),
-            ("generated report.json", "generated report.json still working on it"),
-            ("generated report.json", "generated report.json; still working on follow-up"),
-            ("ビルド成功", "ビルド成功 (作業中)"),
-            ("ビルド成功", "ビルド成功 進捗なし"),
-            ("src/app.py を修正完了", "src/app.py を修正完了 12:30 JST."),
-            ("merged PR #42", "merged PR #42; waiting for CI"),
-        )
-        for clean, with_status in pairs:
-            with self.subTest(clean=clean, with_status=with_status):
-                snap_status_only = self._make_run7_snapshot(
-                    comments=(make_comment(1, f"[manual-progress run=7] {with_status}", created_at=BASE_TS + 100),)
-                )
-                res_healthy = cp.evaluate_card_predicate(
-                    snap_status_only, now_ts=BASE_TS + 999, approved_scopes=DEFAULT_SCOPES
-                )
-                self.assertFalse(res_healthy.eligible)
-                self.assertEqual(res_healthy.reason, "healthy_within_threshold")
-                self.assertEqual(res_healthy.anchor_ts, BASE_TS + 100)
-
-                for first_body, second_body in ((clean, with_status), (with_status, clean)):
-                    snap = self._make_run7_snapshot(
-                        comments=(
-                            make_comment(1, f"[manual-progress run=7] {first_body}", created_at=BASE_TS + 100),
-                            make_comment(2, f"[manual-progress run=7] {second_body}", created_at=BASE_TS + 900),
-                        )
-                    )
-                    for offset in (1200, 1800):
-                        res = cp.evaluate_card_predicate(
-                            snap, now_ts=BASE_TS + offset, approved_scopes=DEFAULT_SCOPES
-                        )
-                        self.assertTrue(res.eligible)
-                        self.assertEqual(res.reason, "eligible_stale")
-                        self.assertEqual(res.anchor_ts, BASE_TS + 100)
-                        self.assertEqual(res.episode.last_novel_progress_comment_id, 1)
-
-    def test_genuinely_distinct_evidence_preserved_including_same_artifact_changed_results(self):
-        distinct_pairs = (
-            ("src/app.py:12:30", "src/app.py:13:30"),
-            ("generated report.json", "verified report.json"),
-            ("生成 reports/2026-01-01.json", "生成 reports/2026-01-02.json"),
-            ("ビルド成功", "認証バグを修正完了"),
-            ("src/app.py を修正完了", "src/app.py を検証完了"),
-            ("src/app.py のビルド失敗", "src/app.py のビルド成功"),
-            ("テスト12件通過", "テスト13件通過"),
-            ("12 tests passed", "13 tests passed"),
-            ("wrote src/app.py", "tested src/app.py"),
-            ("src/app.py: exit=1", "src/app.py: exit=0"),
-            ("report.json sha256=aaaa1111", "report.json sha256=bbbb2222"),
-            ("opened PR #42", "merged PR #42"),
-        )
-        for first_payload, second_payload in distinct_pairs:
-            with self.subTest(first=first_payload, second=second_payload):
-                snap = self._make_run7_snapshot(
-                    comments=(
-                        make_comment(1, f"[manual-progress run=7] {first_payload}", created_at=BASE_TS + 100),
-                        make_comment(2, f"[manual-progress run=7] {second_payload}", created_at=BASE_TS + 900),
-                    )
-                )
-                res_healthy = cp.evaluate_card_predicate(
-                    snap, now_ts=BASE_TS + 1200, approved_scopes=DEFAULT_SCOPES
-                )
-                self.assertFalse(res_healthy.eligible)
-                self.assertEqual(res_healthy.reason, "healthy_within_threshold")
-                self.assertEqual(res_healthy.anchor_ts, BASE_TS + 900)
-
-                res_due = cp.evaluate_card_predicate(
-                    snap, now_ts=BASE_TS + 1800, approved_scopes=DEFAULT_SCOPES
-                )
-                self.assertTrue(res_due.eligible)
-                self.assertEqual(res_due.reason, "eligible_stale")
-                self.assertEqual(res_due.anchor_ts, BASE_TS + 900)
-                self.assertEqual(res_due.episode.last_novel_progress_comment_id, 2)
-
-
-class TestC4BoundedEvidenceCompositionAndProgressiveInflections(unittest.TestCase):
-    def _make_run7_snapshot(self, *, comments=(), **overrides):
-        task = overrides.pop("task", make_task(current_run_id=7))
-        runs = overrides.pop("runs", (make_run(id=7),))
-        return make_snapshot(task=task, runs=runs, comments=comments, **overrides)
-
-    def _assert_replay_stale_at_id1(self, first_payload: str, second_payload: str, *, baseline_key: str) -> None:
-        snap = self._make_run7_snapshot(
-            comments=(
-                make_comment(1, f"[manual-progress run=7] {first_payload}", created_at=BASE_TS + 100),
-                make_comment(2, f"[manual-progress run=7] {second_payload}", created_at=BASE_TS + 900),
-            )
-        )
-        for offset in (1200, 1800):
-            res = cp.evaluate_card_predicate(
-                snap, now_ts=BASE_TS + offset, approved_scopes=DEFAULT_SCOPES
-            )
-            self.assertTrue(res.eligible)
-            self.assertEqual(res.reason, "eligible_stale")
-            self.assertEqual(res.anchor_ts, BASE_TS + 100)
-            self.assertEqual(res.episode.last_novel_progress_comment_id, 1)
-            self.assertEqual(res.episode.key, baseline_key)
-
-    def _assert_novel_update_at_id2(self, first_payload: str, second_payload: str) -> None:
-        snap = self._make_run7_snapshot(
-            comments=(
-                make_comment(1, f"[manual-progress run=7] {first_payload}", created_at=BASE_TS + 100),
-                make_comment(2, f"[manual-progress run=7] {second_payload}", created_at=BASE_TS + 900),
-            )
-        )
-        res_healthy = cp.evaluate_card_predicate(
-            snap, now_ts=BASE_TS + 1200, approved_scopes=DEFAULT_SCOPES
-        )
-        self.assertFalse(res_healthy.eligible)
-        self.assertEqual(res_healthy.reason, "healthy_within_threshold")
-        self.assertEqual(res_healthy.anchor_ts, BASE_TS + 900)
-
-        res_due = cp.evaluate_card_predicate(
-            snap, now_ts=BASE_TS + 1800, approved_scopes=DEFAULT_SCOPES
-        )
-        self.assertTrue(res_due.eligible)
-        self.assertEqual(res_due.reason, "eligible_stale")
-        self.assertEqual(res_due.anchor_ts, BASE_TS + 900)
-        self.assertEqual(res_due.episode.last_novel_progress_comment_id, 2)
-
-    def test_replays_ignore_incidental_status_referencing_artifacts_both_orders_and_positions(self):
-        # Status prose referencing unrelated artifacts (before/after, space/separator) must not alter canonical keys.
-        outcomes = ("テスト12件通過", "12 tests passed")
-        statuses = (
-            "waiting for PR #42",
-            "still working on src/app.py",
-            "src/app.py を確認中です",
-        )
-        separators = (" ", "; ")
-
-        for outcome in outcomes:
-            baseline = cp.evaluate_card_predicate(
-                self._make_run7_snapshot(
-                    comments=(make_comment(1, f"[manual-progress run=7] {outcome}", created_at=BASE_TS + 100),)
-                ),
-                now_ts=BASE_TS + 1200,
-                approved_scopes=DEFAULT_SCOPES,
-            )
-            self.assertTrue(baseline.eligible)
-            self.assertEqual(baseline.anchor_ts, BASE_TS + 100)
-            self.assertEqual(baseline.episode.last_novel_progress_comment_id, 1)
-
-            for status in statuses:
-                for sep in separators:
-                    variants = (
-                        f"{outcome}{sep}{status}",
-                        f"{status}{sep}{outcome}",
-                    )
-                    for variant in variants:
-                        with self.subTest(outcome=outcome, variant=variant):
-                            # The variant alone must count as valid initial progress at +100.
-                            snap_initial = self._make_run7_snapshot(
-                                comments=(make_comment(1, f"[manual-progress run=7] {variant}", created_at=BASE_TS + 100),)
-                            )
-                            res_init_healthy = cp.evaluate_card_predicate(
-                                snap_initial, now_ts=BASE_TS + 999, approved_scopes=DEFAULT_SCOPES
-                            )
-                            self.assertFalse(res_init_healthy.eligible)
-                            self.assertEqual(res_init_healthy.reason, "healthy_within_threshold")
-                            self.assertEqual(res_init_healthy.anchor_ts, BASE_TS + 100)
-
-                            # Replay in both orders: clean -> with_status and with_status -> clean.
-                            self._assert_replay_stale_at_id1(outcome, variant, baseline_key=baseline.episode.key)
-                            self._assert_replay_stale_at_id1(variant, outcome, baseline_key=baseline.episode.key)
-
-    def test_order_permutations_status_positions_and_direct_target_changes(self):
-        # Equivalent result permutations and status additions on unchanged targets must collapse at +100 ID1.
-        equivalent_pairs = (
-            ("テスト12件通過 exit=0", "exit=0 テスト12件通過"),
-            ("12 tests passed exit=0", "exit=0 12 tests passed"),
-            ("テスト12件通過 sha256=aaaa1111", "sha256=aaaa1111 テスト12件通過"),
-            ("テスト12件通過 exit=0 sha256=aaaa1111", "sha256=aaaa1111 exit=0 テスト12件通過"),
-            ("12 tests passed exit=0 sha256=aaaa1111", "sha256=aaaa1111 exit=0 12 tests passed"),
-            ("src/app.py: テスト12件通過 exit=0", "src/app.py: exit=0 テスト12件通過"),
-            ("src/app.py: テスト12件通過 exit=0", "waiting for PR #42 src/app.py: exit=0 テスト12件通過"),
-            ("src/app.py: テスト12件通過 exit=0", "src/app.py: テスト12件通過 exit=0 src/other.py を確認中です"),
-            ("src/app.py: テスト12件通過", "src/other.py を確認中です src/app.py: テスト12件通過"),
-            ("src/app.py: テスト12件通過", "still working on src/other.py src/app.py: テスト12件通過"),
-            ("src/app.py: 12 tests passed", "12 tests passed in src/app.py"),
-            ("report.json テスト12件通過 sha256=aaaa1111", "report.json sha256=aaaa1111 テスト12件通過"),
-            ("report.json テスト12件通過 sha256=aaaa1111", "report.json テスト12件通過 sha256=aaaa1111 waiting for PR #42"),
-            ("src/app.py: テスト12件通過 exit=0 sha256=aaaa1111", "src/app.py: sha256=aaaa1111 exit=0 テスト12件通過"),
-            ("src/app.py を修正完了 テスト12件通過", "テスト12件通過 src/app.py を修正完了"),
-            ("src/app.py:12:30 テスト12件通過", "テスト12件通過 src/app.py:12:30"),
-            ("report.json sha256=aaaa1111", "sha256=aaaa1111 report.json"),
-        )
-        for first_payload, second_payload in equivalent_pairs:
-            with self.subTest(equivalent=(first_payload, second_payload)):
-                baseline = cp.evaluate_card_predicate(
-                    self._make_run7_snapshot(
-                        comments=(make_comment(1, f"[manual-progress run=7] {first_payload}", created_at=BASE_TS + 100),)
-                    ),
-                    now_ts=BASE_TS + 1200,
-                    approved_scopes=DEFAULT_SCOPES,
-                )
-                self.assertTrue(baseline.eligible)
-                self.assertEqual(baseline.anchor_ts, BASE_TS + 100)
-                self.assertEqual(baseline.episode.last_novel_progress_comment_id, 1)
-                self._assert_replay_stale_at_id1(first_payload, second_payload, baseline_key=baseline.episode.key)
-                self._assert_replay_stale_at_id1(second_payload, first_payload, baseline_key=baseline.episode.key)
-
-        # Changing a direct outcome target must update anchor to +900, healthy +1200, due +1800 ID2.
-        changed_target_pairs = (
-            ("src/app.py: テスト12件通過", "src/other.py: テスト12件通過"),
-            ("src/app.py: 12 tests passed", "src/other.py: 12 tests passed"),
-            ("12 tests passed in src/app.py", "12 tests passed in src/other.py"),
-            ("src/app.py: テスト12件通過 exit=0", "src/other.py: テスト12件通過 exit=0"),
-            ("report.json テスト12件通過 sha256=aaaa1111", "other.json テスト12件通過 sha256=aaaa1111"),
-            ("生成 reports/2026-01-01.json exit=0", "生成 reports/2026-01-02.json exit=0"),
-            ("src/app.py:12:30 テスト12件通過", "src/app.py:13:30 テスト12件通過"),
-        )
-        for first_payload, second_payload in changed_target_pairs:
-            with self.subTest(changed_target=(first_payload, second_payload)):
-                self._assert_novel_update_at_id2(first_payload, second_payload)
-
-    def test_independent_machine_results_retained_alongside_quantified_outcomes(self):
-        # Independent exit codes and digests alongside quantified outcomes must never be discarded.
-        independent_update_pairs = (
-            ("src/app.py: テスト12件通過 exit=1", "src/app.py: テスト12件通過 exit=0"),
-            ("report.json テスト12件通過 sha256=aaaa1111", "report.json テスト12件通過 sha256=bbbb2222"),
-            # Count + exit + digest together: varying just one field independently must update.
-            ("src/app.py: テスト12件通過 exit=1 sha256=aaaa1111", "src/app.py: テスト13件通過 exit=1 sha256=aaaa1111"),
-            ("src/app.py: テスト12件通過 exit=1 sha256=aaaa1111", "src/app.py: テスト12件通過 exit=0 sha256=aaaa1111"),
-            ("src/app.py: テスト12件通過 exit=1 sha256=aaaa1111", "src/app.py: テスト12件通過 exit=1 sha256=bbbb2222"),
-            ("12 tests passed exit=1 sha256=aaaa1111", "13 tests passed exit=1 sha256=aaaa1111"),
-            ("12 tests passed exit=1 sha256=aaaa1111", "12 tests passed exit=0 sha256=aaaa1111"),
-            ("12 tests passed exit=1 sha256=aaaa1111", "12 tests passed exit=1 sha256=bbbb2222"),
-        )
-        for first_payload, second_payload in independent_update_pairs:
-            with self.subTest(update=(first_payload, second_payload)):
-                self._assert_novel_update_at_id2(first_payload, second_payload)
-
-        # Mixed control markers alongside composite results must remain rejected without control authority.
-        baseline_empty = cp.evaluate_card_predicate(
-            self._make_run7_snapshot(),
-            now_ts=BASE_TS + 900,
-            approved_scopes=DEFAULT_SCOPES,
-        )
-        snap_mixed = self._make_run7_snapshot(
-            comments=(
-                make_comment(
-                    1,
-                    "[manual-progress run=7] src/app.py: テスト12件通過 exit=0 [manual-wait run=7 hold]",
-                    created_at=BASE_TS + 800,
-                ),
-            )
-        )
-        res_mixed = cp.evaluate_card_predicate(
-            snap_mixed, now_ts=BASE_TS + 900, approved_scopes=DEFAULT_SCOPES
-        )
-        self.assertTrue(res_mixed.eligible)
-        self.assertEqual(res_mixed.reason, "eligible_stale")
-        self.assertIsNone(res_mixed.wait_kind)
-        self.assertEqual(res_mixed.anchor_ts, BASE_TS)
-        self.assertEqual(res_mixed.episode.last_novel_progress_comment_id, 0)
-        self.assertEqual(res_mixed.episode.key, baseline_empty.episode.key)
-
-    def test_japanese_explicit_progressive_inflections_rejected_and_completion_counted(self):
-        baseline = cp.evaluate_card_predicate(
-            self._make_run7_snapshot(),
-            now_ts=BASE_TS + 900,
-            approved_scopes=DEFAULT_SCOPES,
-        )
-        self.assertTrue(baseline.eligible)
-        self.assertEqual(baseline.anchor_ts, BASE_TS)
-        self.assertEqual(baseline.episode.last_novel_progress_comment_id, 0)
-
-        progressive_payloads = (
-            "src/app.py を修正しています",
-            "src/app.py を修正している",
-            "src/app.py を修正してる",
-            "src/app.py を修正してます",
-            "src/app.py を修正しております",
-            "src/app.py が修正されています",
-            "src/app.py を修正しつつある",
-            "src/app.py を修正する",
-            "src/app.py を修正します",
-            "src/app.py を書き込んでいます",
-            "認証バグを修正しています",
-            "テスト12件修正しています",
-        )
-        for payload in progressive_payloads:
-            with self.subTest(progressive=payload):
-                snap = self._make_run7_snapshot(
-                    comments=(
-                        make_comment(1, f"[manual-progress run=7] {payload}", created_at=BASE_TS + 800),
-                    )
-                )
-                res = cp.evaluate_card_predicate(
-                    snap, now_ts=BASE_TS + 900, approved_scopes=DEFAULT_SCOPES
-                )
-                self.assertTrue(res.eligible)
-                self.assertEqual(res.reason, "eligible_stale")
-                self.assertEqual(res.anchor_ts, BASE_TS)
-                self.assertEqual(res.episode.last_novel_progress_comment_id, 0)
-                self.assertEqual(res.episode.key, baseline.episode.key)
-
-        # Progressive at +100 followed by 修正完了 on the same artifact at +900 must count only completion.
-        snap_prog_then_done = self._make_run7_snapshot(
-            comments=(
-                make_comment(1, "[manual-progress run=7] src/app.py を修正しています", created_at=BASE_TS + 100),
-                make_comment(2, "[manual-progress run=7] src/app.py を修正完了", created_at=BASE_TS + 900),
-            )
-        )
-        res_healthy = cp.evaluate_card_predicate(
-            snap_prog_then_done, now_ts=BASE_TS + 1200, approved_scopes=DEFAULT_SCOPES
-        )
-        self.assertFalse(res_healthy.eligible)
-        self.assertEqual(res_healthy.reason, "healthy_within_threshold")
-        self.assertEqual(res_healthy.anchor_ts, BASE_TS + 900)
-
-        res_due = cp.evaluate_card_predicate(
-            snap_prog_then_done, now_ts=BASE_TS + 1800, approved_scopes=DEFAULT_SCOPES
-        )
-        self.assertTrue(res_due.eligible)
-        self.assertEqual(res_due.reason, "eligible_stale")
-        self.assertEqual(res_due.anchor_ts, BASE_TS + 900)
-        self.assertEqual(res_due.episode.last_novel_progress_comment_id, 2)
-
-        # Same-comment progressive + completion collapses identically to standalone completion.
-        completion_baseline = cp.evaluate_card_predicate(
-            self._make_run7_snapshot(
-                comments=(make_comment(1, "[manual-progress run=7] src/app.py を修正完了", created_at=BASE_TS + 100),)
-            ),
-            now_ts=BASE_TS + 1200,
-            approved_scopes=DEFAULT_SCOPES,
-        )
-        for combined in (
-            "src/app.py を修正しています; src/app.py を修正完了",
-            "src/app.py を修正しています src/app.py を修正完了",
-        ):
-            with self.subTest(combined=combined):
-                self._assert_replay_stale_at_id1(
-                    combined, "src/app.py を修正完了", baseline_key=completion_baseline.episode.key
-                )
-                self._assert_replay_stale_at_id1(
-                    "src/app.py を修正完了", combined, baseline_key=completion_baseline.episode.key
-                )
-
-    def test_preceding_machine_and_status_artifacts_preserve_true_verb_targets(self):
-        # Preceding standalone machine/locator artifacts or status-owned references must not
-        # bind to a verb ahead of its true target; equivalent orderings collapse at +100 ID1.
-        equivalent_pairs = (
-            ("生成 reports/2026-01-01.json exit=0", "exit=0 生成 reports/2026-01-01.json"),
-            ("生成 report.json", "waiting for PR #42 生成 report.json"),
-            ("生成 report.json", "生成 report.json waiting for PR #42"),
-            ("生成 reports/2026-01-01.json sha256=aaaa1111", "sha256=aaaa1111 生成 reports/2026-01-01.json"),
-            ("生成 reports/2026-01-01.json commit=abcdef1", "commit=abcdef1 生成 reports/2026-01-01.json"),
-            ("生成 reports/2026-01-01.json src/app.py:12:30", "src/app.py:12:30 生成 reports/2026-01-01.json"),
-            ("生成 report.json", "still working on src/other.py 生成 report.json"),
-            ("ビルド成功 exit=0", "exit=0 ビルド成功"),
-            ("ビルド成功", "waiting for PR #42 ビルド成功"),
-            ("generated report.json sha256=aaaa1111", "report.json generated sha256=aaaa1111"),
-            ("generated report.json commit=abcdef1", "report.json generated commit=abcdef1"),
-            ("generated report.json exit=0", "exit=0 generated report.json"),
-            ("verified diff sha256=abcd1234", "sha256=abcd1234 verified diff"),
-            # Direct artifact-before-verb and verb-before-artifact controls.
-            ("src/app.py を修正完了", "修正完了 src/app.py"),
-            ("reports/2026-01-01.json を生成", "生成 reports/2026-01-01.json"),
-        )
-        for first_payload, second_payload in equivalent_pairs:
-            with self.subTest(equivalent=(first_payload, second_payload)):
-                baseline = cp.evaluate_card_predicate(
-                    self._make_run7_snapshot(
-                        comments=(make_comment(1, f"[manual-progress run=7] {first_payload}", created_at=BASE_TS + 100),)
-                    ),
-                    now_ts=BASE_TS + 1200,
-                    approved_scopes=DEFAULT_SCOPES,
-                )
-                self.assertTrue(baseline.eligible)
-                self.assertEqual(baseline.anchor_ts, BASE_TS + 100)
-                self.assertEqual(baseline.episode.last_novel_progress_comment_id, 1)
-
-                for single_payload in (first_payload, second_payload):
-                    res_init = cp.evaluate_card_predicate(
-                        self._make_run7_snapshot(
-                            comments=(make_comment(1, f"[manual-progress run=7] {single_payload}", created_at=BASE_TS + 100),)
-                        ),
-                        now_ts=BASE_TS + 999,
-                        approved_scopes=DEFAULT_SCOPES,
-                    )
-                    self.assertFalse(res_init.eligible)
-                    self.assertEqual(res_init.reason, "healthy_within_threshold")
-                    self.assertEqual(res_init.anchor_ts, BASE_TS + 100)
-
-                self._assert_replay_stale_at_id1(first_payload, second_payload, baseline_key=baseline.episode.key)
-                self._assert_replay_stale_at_id1(second_payload, first_payload, baseline_key=baseline.episode.key)
-
-        # Varying just the true target, dated path, or machine result must update to +900 ID2.
-        changed_pairs = (
-            ("exit=0 生成 reports/2026-01-01.json", "exit=0 生成 reports/2026-01-02.json"),
-            ("exit=1 生成 reports/2026-01-01.json", "exit=0 生成 reports/2026-01-01.json"),
-            ("waiting for PR #42 生成 report.json", "waiting for PR #42 生成 other.json"),
-            ("still working on src/other.py 生成 report.json", "still working on src/other.py 生成 other.json"),
-            ("sha256=aaaa1111 生成 reports/2026-01-01.json", "sha256=aaaa1111 生成 reports/2026-01-02.json"),
-            ("sha256=aaaa1111 生成 reports/2026-01-01.json", "sha256=bbbb2222 生成 reports/2026-01-01.json"),
-            ("commit=abcdef1 生成 reports/2026-01-01.json", "commit=abcdef1 生成 reports/2026-01-02.json"),
-            ("report.json generated sha256=aaaa1111", "other.json generated sha256=aaaa1111"),
-            # Direct artifact-before-verb and verb-before-artifact distinct-target controls.
-            ("src/app.py を修正完了", "src/other.py を修正完了"),
-            ("src/app.py のビルド失敗", "src/app.py のビルド成功"),
-            ("生成 reports/2026-01-01.json", "生成 reports/2026-01-02.json"),
-        )
-        for first_payload, second_payload in changed_pairs:
-            with self.subTest(changed=(first_payload, second_payload)):
-                self._assert_novel_update_at_id2(first_payload, second_payload)
-
-        # Status-owned or exit-only artifacts before a bare Japanese verb with no true target stay non-evidence.
-        baseline_empty = cp.evaluate_card_predicate(
-            self._make_run7_snapshot(),
-            now_ts=BASE_TS + 900,
-            approved_scopes=DEFAULT_SCOPES,
-        )
-        for non_evidence in (
-            "waiting for PR #42 生成",
-            "still working on src/app.py 生成",
-            "exit=0 生成",
-        ):
-            with self.subTest(non_evidence=non_evidence):
-                res = cp.evaluate_card_predicate(
-                    self._make_run7_snapshot(
-                        comments=(make_comment(1, f"[manual-progress run=7] {non_evidence}", created_at=BASE_TS + 800),)
-                    ),
-                    now_ts=BASE_TS + 900,
-                    approved_scopes=DEFAULT_SCOPES,
-                )
-                self.assertTrue(res.eligible)
-                self.assertEqual(res.reason, "eligible_stale")
-                self.assertEqual(res.anchor_ts, BASE_TS)
-                self.assertEqual(res.episode.last_novel_progress_comment_id, 0)
-                self.assertEqual(res.episode.key, baseline_empty.episode.key)
-
-    def test_direct_locator_jp_completion_binding_precedence(self):
-        # Direct locator repairs with Japanese completion suffixes must bind consistently across
-        # word orders without masking the verb as a standalone JP result before fallback, while
-        # preserving line/column sensitivity, genuine outcome changes, and sibling machine-record controls.
-        equivalent_pairs = (
-            ("src/app.py:12:30 を修正完了", "修正完了 src/app.py:12:30"),
-            ("src/app.py:12:30 を検証完了", "検証完了 src/app.py:12:30"),
-            ("src/app.py:12:30 を修正済み", "修正済み src/app.py:12:30"),
-            ("生成 reports/2026-01-01.json src/app.py:12:30", "src/app.py:12:30 生成 reports/2026-01-01.json"),
-            ("修正完了 src/app.py src/other.py:12:30", "src/other.py:12:30 修正完了 src/app.py"),
-            ("src/app.py:12:30 を修正完了 exit=0", "exit=0 src/app.py:12:30 を修正完了"),
-            ("修正完了 src/app.py:12:30 exit=0", "exit=0 修正完了 src/app.py:12:30"),
-            ("src/app.py:12:30 を修正完了", "waiting for PR #42 src/app.py:12:30 を修正完了"),
-            ("修正完了 src/app.py:12:30", "waiting for PR #42 修正完了 src/app.py:12:30"),
-            ("修正完了 src/app.py:12:30 sha256=aaaa1111", "sha256=aaaa1111 修正完了 src/app.py:12:30"),
-            ("修正完了 src/app.py:12:30 commit=abcdef1", "commit=abcdef1 修正完了 src/app.py:12:30"),
-            ("ビルド成功 src/app.py:12:30", "src/app.py:12:30 ビルド成功"),
-            ("ビルド成功 sha256=aaaa1111", "sha256=aaaa1111 ビルド成功"),
-            ("ビルド成功 exit=0", "exit=0 ビルド成功"),
-            ("認証バグを修正完了 src/app.py:12:30", "src/app.py:12:30 認証バグを修正完了"),
-        )
-        for first_payload, second_payload in equivalent_pairs:
-            with self.subTest(equivalent=(first_payload, second_payload)):
-                baseline = cp.evaluate_card_predicate(
-                    self._make_run7_snapshot(
-                        comments=(make_comment(1, f"[manual-progress run=7] {first_payload}", created_at=BASE_TS + 100),)
-                    ),
-                    now_ts=BASE_TS + 1200,
-                    approved_scopes=DEFAULT_SCOPES,
-                )
-                self.assertTrue(baseline.eligible)
-                self.assertEqual(baseline.anchor_ts, BASE_TS + 100)
-                self.assertEqual(baseline.episode.last_novel_progress_comment_id, 1)
-
-                for single_payload in (first_payload, second_payload):
-                    res_init = cp.evaluate_card_predicate(
-                        self._make_run7_snapshot(
-                            comments=(make_comment(1, f"[manual-progress run=7] {single_payload}", created_at=BASE_TS + 100),)
-                        ),
-                        now_ts=BASE_TS + 999,
-                        approved_scopes=DEFAULT_SCOPES,
-                    )
-                    self.assertFalse(res_init.eligible)
-                    self.assertEqual(res_init.reason, "healthy_within_threshold")
-                    self.assertEqual(res_init.anchor_ts, BASE_TS + 100)
-
-                self._assert_replay_stale_at_id1(first_payload, second_payload, baseline_key=baseline.episode.key)
-                self._assert_replay_stale_at_id1(second_payload, first_payload, baseline_key=baseline.episode.key)
-
-        # Changing only line/column, outcome verb/polarity, or sibling machine record must advance to +900 ID2.
-        changed_pairs = (
-            ("src/app.py:12:30 を修正完了", "src/app.py:13:30 を修正完了"),
-            ("src/app.py:12:30 を修正完了", "src/app.py:12:31 を修正完了"),
-            ("修正完了 src/app.py:12:30", "修正完了 src/app.py:13:30"),
-            ("修正完了 src/app.py:12:30", "修正完了 src/app.py:12:31"),
-            ("src/app.py:12:30 を修正完了", "src/app.py:12:30 を検証完了"),
-            ("修正完了 src/app.py:12:30", "検証完了 src/app.py:12:30"),
-            ("src/app.py:12:30 のビルド失敗", "src/app.py:12:30 のビルド成功"),
-            ("exit=1 修正完了 src/app.py:12:30", "exit=0 修正完了 src/app.py:12:30"),
-            ("sha256=aaaa1111 修正完了 src/app.py:12:30", "sha256=bbbb2222 修正完了 src/app.py:12:30"),
-            ("sha256=aaaa1111 修正完了 src/app.py:12:30", "sha256=aaaa1111 修正完了 src/app.py:13:30"),
-        )
-        for first_payload, second_payload in changed_pairs:
-            with self.subTest(changed=(first_payload, second_payload)):
-                self._assert_novel_update_at_id2(first_payload, second_payload)
 
 
 if __name__ == "__main__":

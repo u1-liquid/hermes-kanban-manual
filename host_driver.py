@@ -34,7 +34,6 @@ from dataclasses import dataclass
 import inspect
 import logging
 import math
-import re
 import sqlite3
 import threading
 import time
@@ -50,8 +49,6 @@ logger = logging.getLogger(__name__)
 
 CADENCE_SECONDS: float = 600.0
 DRIVER_TASK_NAME: str = "kmw-runner"
-
-_SAFE_TOKEN_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}\Z")
 
 
 def _is_positive_finite(value: Any) -> bool:
@@ -187,32 +184,14 @@ class NarrowH1ScanRuntime:
         task_id: str,
         run_id: int,
     ) -> tuple[watchdog.VerifiedAssigneeRoute | None, str]:
-        if self._route_resolver is None:
-            return (None, watchdog.ROUTE_UNAVAILABLE_DETAIL)
-        try:
-            route = self._route_resolver(
-                expected_assignee, board_identity, tenant, task_id, run_id
-            )
-        except Exception:
-            return (None, "route_ambiguous")
-        if route is None:
-            return (None, watchdog.ROUTE_UNAVAILABLE_DETAIL)
-        if not isinstance(route, watchdog.VerifiedAssigneeRoute):
-            return (None, "route_malformed")
-        if route.authority_verified is not True:
-            return (None, "route_unverified")
-        if route.assignee_id != expected_assignee:
-            return (None, "route_assignee_mismatch")
-        if (
-            type(route.route_id) is not str
-            or not route.route_id.strip()
-            or not _SAFE_TOKEN_RE.fullmatch(route.route_id.strip())
-            or type(route.channel) is not str
-            or not route.channel.strip()
-            or not _SAFE_TOKEN_RE.fullmatch(route.channel.strip())
-        ):
-            return (None, "route_malformed")
-        return (route, "ok")
+        return watchdog.resolve_verified_route(
+            self._route_resolver,
+            expected_assignee=expected_assignee,
+            board_identity=board_identity,
+            tenant=tenant,
+            task_id=task_id,
+            run_id=run_id,
+        )
 
     def deliver(self, request: watchdog.DeliveryRequest) -> watchdog.DeliveryOutcome:
         if self._delivery_sink is None:

@@ -53,8 +53,7 @@ SCAN_CADENCE_SECONDS = episode_ledger.DEFAULT_SCAN_INTERVAL_SECONDS
 STALE_THRESHOLD_SECONDS = card_predicate.STALE_THRESHOLD_SECONDS
 
 _BOARD_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,127}\Z")
-_TASK_ID_RE = re.compile(r"\At_[a-f0-9]+\Z")
-_SAFE_TOKEN_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}\Z")
+SAFE_TOKEN_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}\Z")
 _DELIVERY_OUTCOME_STATUSES = frozenset(
     {
         "accepted",
@@ -114,7 +113,7 @@ def _error_response(code: str, message: str) -> str:
 def _validate_scope_values(board: Any, task_id: Any, run_id: Any) -> tuple[str, str, int]:
     if type(board) is not str or board == "default" or not _BOARD_RE.fullmatch(board):
         raise handoff.ValidationError("Explicit named board other than 'default' is required")
-    if type(task_id) is not str or not _TASK_ID_RE.fullmatch(task_id):
+    if type(task_id) is not str or not card_predicate.TASK_ID_RE.fullmatch(task_id):
         raise handoff.ValidationError("Strict explicit task_id is required")
     if type(run_id) is not int or run_id <= 0:
         raise handoff.ValidationError("Strict positive integer run_id is required")
@@ -290,7 +289,7 @@ def _is_positive_finite(value: Any) -> bool:
 
 
 def _validate_safe_token(value: Any, name: str) -> str:
-    if type(value) is not str or not _SAFE_TOKEN_RE.fullmatch(value):
+    if type(value) is not str or not SAFE_TOKEN_RE.fullmatch(value):
         raise handoff.ValidationError(f"{name} must be a bounded safe identifier")
     return value
 
@@ -347,7 +346,7 @@ def build_safe_watchdog_prompt(
 ) -> str:
     """Build a bounded safe prompt containing only validated IDs and safety constraints."""
     clean_board = _validate_safe_token(board_identity, "board_identity")
-    if type(task_id) is not str or not _TASK_ID_RE.fullmatch(task_id):
+    if type(task_id) is not str or not card_predicate.TASK_ID_RE.fullmatch(task_id):
         raise handoff.ValidationError("task_id must be a valid task identifier")
     if type(run_id) is not int or run_id <= 0:
         raise handoff.ValidationError("run_id must be a strict positive integer")
@@ -375,7 +374,7 @@ def build_safe_h1_reminder_prompt(
 ) -> str:
     """Build a bounded safe reminder prompt for an unacknowledged persisted H1 handoff."""
     clean_board = _validate_safe_token(board_identity, "board_identity")
-    if type(task_id) is not str or not _TASK_ID_RE.fullmatch(task_id):
+    if type(task_id) is not str or not card_predicate.TASK_ID_RE.fullmatch(task_id):
         raise handoff.ValidationError("task_id must be a valid task identifier")
     if type(run_id) is not int or run_id <= 0:
         raise handoff.ValidationError("run_id must be a strict positive integer")
@@ -391,6 +390,45 @@ def build_safe_h1_reminder_prompt(
         "Never automatically transition the card, renew claim TTL, dispatch, "
         "relaunch workers, duplicate writers, or expand permissions."
     )
+
+
+def resolve_verified_route(
+    route_resolver: Optional[
+        Callable[[str, str, Optional[str], str, int], Optional[VerifiedAssigneeRoute]]
+    ],
+    *,
+    expected_assignee: str,
+    board_identity: str,
+    tenant: Optional[str],
+    task_id: str,
+    run_id: int,
+) -> tuple[Optional[VerifiedAssigneeRoute], str]:
+    if route_resolver is None:
+        return (None, ROUTE_UNAVAILABLE_DETAIL)
+    try:
+        route = route_resolver(
+            expected_assignee, board_identity, tenant, task_id, run_id
+        )
+    except Exception:
+        return (None, "route_ambiguous")
+    if route is None:
+        return (None, ROUTE_UNAVAILABLE_DETAIL)
+    if not isinstance(route, VerifiedAssigneeRoute):
+        return (None, "route_malformed")
+    if route.authority_verified is not True:
+        return (None, "route_unverified")
+    if route.assignee_id != expected_assignee:
+        return (None, "route_assignee_mismatch")
+    if (
+        type(route.route_id) is not str
+        or not route.route_id.strip()
+        or not SAFE_TOKEN_RE.fullmatch(route.route_id.strip())
+        or type(route.channel) is not str
+        or not route.channel.strip()
+        or not SAFE_TOKEN_RE.fullmatch(route.channel.strip())
+    ):
+        return (None, "route_malformed")
+    return (route, "ok")
 
 
 class OfflineScanRuntime:
@@ -595,32 +633,14 @@ class OfflineScanRuntime:
         task_id: str,
         run_id: int,
     ) -> tuple[Optional[VerifiedAssigneeRoute], str]:
-        if self._route_resolver is None:
-            return (None, ROUTE_UNAVAILABLE_DETAIL)
-        try:
-            route = self._route_resolver(
-                expected_assignee, board_identity, tenant, task_id, run_id
-            )
-        except Exception:
-            return (None, "route_ambiguous")
-        if route is None:
-            return (None, ROUTE_UNAVAILABLE_DETAIL)
-        if not isinstance(route, VerifiedAssigneeRoute):
-            return (None, "route_malformed")
-        if route.authority_verified is not True:
-            return (None, "route_unverified")
-        if route.assignee_id != expected_assignee:
-            return (None, "route_assignee_mismatch")
-        if (
-            type(route.route_id) is not str
-            or not route.route_id.strip()
-            or not _SAFE_TOKEN_RE.fullmatch(route.route_id.strip())
-            or type(route.channel) is not str
-            or not route.channel.strip()
-            or not _SAFE_TOKEN_RE.fullmatch(route.channel.strip())
-        ):
-            return (None, "route_malformed")
-        return (route, "ok")
+        return resolve_verified_route(
+            self._route_resolver,
+            expected_assignee=expected_assignee,
+            board_identity=board_identity,
+            tenant=tenant,
+            task_id=task_id,
+            run_id=run_id,
+        )
 
     def deliver(self, request: DeliveryRequest) -> DeliveryOutcome:
         if self._delivery_sink is None:

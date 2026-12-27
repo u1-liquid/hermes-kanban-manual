@@ -29,7 +29,6 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 import inspect
 import os
-import re
 from typing import Any
 
 from gateway import session_context as _gateway_session_context
@@ -45,7 +44,7 @@ from hermes_cli.plugins import PluginHomeMoved
 from hermes_cli.profiles import normalize_profile_name, profile_exists
 from hermes_constants import PROFILE_ID_RE
 
-from . import card_predicate, handoff, host_board, watchdog
+from . import card_predicate, handoff, host_board, host_store, watchdog
 
 
 PLUGIN_ID = "hermes-kanban-manual"
@@ -68,10 +67,6 @@ ORCHESTRATOR_REASONS = (
     "orchestrator_base_invalid",
     "orchestrator_not_served",
 )
-
-_BOARD_SLUG_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
-_TASK_ID_RE = re.compile(r"\At_[a-f0-9]+\Z")
-_TENANT_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}\Z")
 
 _RETIRED_EXACT_KEYS = frozenset(
     {
@@ -215,7 +210,7 @@ def _validate_profile_id(raw: object) -> str | None:
 
 
 def _validate_board_slug(raw: object) -> str | None:
-    if type(raw) is not str or raw == "default" or not _BOARD_SLUG_RE.fullmatch(raw):
+    if type(raw) is not str or raw == "default" or not host_store.BOARD_SLUG_RE.fullmatch(raw):
         return None
     return raw
 
@@ -611,7 +606,7 @@ def validate_policy(raw: Any, *, owner: str) -> PolicyLoadResult:
         raw_tenant = entry.get("tenant", None)
         if raw_tenant is None:
             tenant: str | None = None
-        elif type(raw_tenant) is str and _TENANT_RE.fullmatch(raw_tenant) and not _has_control_chars(raw_tenant):
+        elif type(raw_tenant) is str and watchdog.SAFE_TOKEN_RE.fullmatch(raw_tenant) and not _has_control_chars(raw_tenant):
             tenant = raw_tenant
         else:
             return _invalid_policy(
@@ -763,7 +758,7 @@ def resolve_principal_for(
             code="unqualified_binding",
             reason="invalid_board",
         )
-    if type(task_id) is not str or not _TASK_ID_RE.fullmatch(task_id):
+    if type(task_id) is not str or not card_predicate.TASK_ID_RE.fullmatch(task_id):
         return PrincipalResolution(
             ok=False,
             principal=None,

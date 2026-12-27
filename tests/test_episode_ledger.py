@@ -318,8 +318,8 @@ class TestColdStartAndKeyInvariants(LedgerTestCase):
             now_ts=ep1_ts + 2,
         )
 
-        # Replay of comment #10 evidence (even with different case/punctuation) must NOT rearm a new episode.
-        c11_replay = make_comment(11, "[manual-progress run=242] BUILT SCHEMA MIGRATION V1!", created_at=ep1_ts + 100)
+        # Replay of comment #10 evidence (even with different case/whitespace) must NOT rearm a new episode.
+        c11_replay = make_comment(11, "[manual-progress run=242] BUILT   SCHEMA\nMIGRATION  V1", created_at=ep1_ts + 100)
         snap_replay = make_snapshot(comments=(c10, c11_replay))
         replay_scan_ts = ep1_ts + SCAN_INTERVAL
         lease = self.acquire_or_fail(ledger, now_ts=replay_scan_ts)
@@ -511,7 +511,7 @@ class TestPreSendLeaseRevalidationAndNoTxAcrossIO(LedgerTestCase):
         # Case 2: Re-reserve, then fresh decision points to a different episode key -> discarded.
         res2 = ledger.reserve(lease, dec, now_ts=stale_ts + 10)
         self.assertTrue(res2.reserved)
-        # Use bounded positive progress grammar accepted by frozen card_predicate.normalize_progress_evidence.
+        # Use an explicit post-start owner progress comment accepted by card_predicate.normalize_progress_evidence.
         other_snap = make_snapshot(
             comments=(make_comment(2, "[manual-progress run=242] fixed parser bug", created_at=BASE_TS + 100),),
         )
@@ -549,7 +549,7 @@ class TestPreSendLeaseRevalidationAndNoTxAcrossIO(LedgerTestCase):
         stale_ts = BASE_TS + INACTIVITY_THRESHOLD
         lease = self.acquire_or_fail(ledger1, now_ts=stale_ts)
 
-        # Use lowercase hex task IDs matching frozen card_predicate._TASK_ID_RE, and explicitly match
+        # Use lowercase hex task IDs matching frozen card_predicate.TASK_ID_RE, and explicitly match
         # current_run_id=243 to run 243 for the second positive fixture while retaining a mismatched negative control.
         card1_id = "t_ca1d0001"
         card2_id = "t_ca1d0002"
@@ -787,7 +787,7 @@ class TestAmbiguityRestartPersistenceAndReconciliation(LedgerTestCase):
         t0 = BASE_TS + INACTIVITY_THRESHOLD
         lease = self.acquire_or_fail(ledger1, now_ts=t0)
 
-        # Lowercase hex task IDs satisfy frozen card_predicate._TASK_ID_RE.
+        # Lowercase hex task IDs satisfy frozen card_predicate.TASK_ID_RE.
         cases = [
             ("t_0301a001", 301, "timeout"),
             ("t_0302a002", 302, "cancel"),
@@ -861,7 +861,7 @@ class TestAmbiguityRestartPersistenceAndReconciliation(LedgerTestCase):
 
         snaps = {}
         keys = {}
-        # Lowercase hex task IDs satisfy frozen card_predicate._TASK_ID_RE.
+        # Lowercase hex task IDs satisfy frozen card_predicate.TASK_ID_RE.
         for name, task_id, run_id in (
             ("acc", "t_0401a001", 401),
             ("sup", "t_0402a002", 402),

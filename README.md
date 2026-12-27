@@ -1,12 +1,22 @@
 # hermes-kanban-manual
 
-Record work on a Hermes Kanban board without launching a worker. The plugin adds four manual lifecycle tools (`kanban_start`, `kanban_pause`, `kanban_resume`, `kanban_finish`) and four separable H1 handoff/activity tools (`kanban_handoff`, `kanban_ack`, `kanban_progress`, `kanban_manual_heartbeat`) to the `kanban` toolset. It does not override native `kanban_heartbeat`, replace the dashboard, or disable or run a dispatcher itself.
+Start, pause, resume and finish cards on your existing Hermes Kanban board.
+You keep the dashboard and card history. The plugin records your decisions
+without launching workers or controlling their processes.
 
-## Setup
+An optional watchdog reminds you about inactive cards and unacknowledged
+handoffs. It never changes a card's status.
 
-Tested on Linux with Hermes Agent 1.0.8 and Python 3.14. The plugin uses Hermes internal APIs and `fcntl`. Check compatibility before upgrading Hermes.
+[Install](#install) · [Work with a card](#work-with-a-card) · [Reminders](#reminders) · [Operator setup](#operator-setup) · [Tests](#tests)
 
-For every Gateway sharing the board, set these options in `config.yaml`:
+## Install
+
+Tested on Linux with Hermes Agent 1.0.8 and Python 3.14. The plugin uses
+`fcntl` and internal Hermes APIs. Check compatibility before upgrading Hermes.
+
+### Disable automatic dispatch
+
+Set both options in `config.yaml` for **every Gateway sharing the board**:
 
 ```yaml
 kanban:
@@ -14,43 +24,172 @@ kanban:
   reconcile_orphans: false
 ```
 
-Restart the affected Gateways when existing work can safely stop. Stop any independent dispatcher. The plugin refuses writes while the dispatcher lock is held. It does not prevent another process from starting a dispatcher later.
+Stop any standalone dispatcher and restart the affected Gateways when it is
+safe to interrupt existing work. The plugin does not disable dispatchers or
+prevent another process from starting one later.
+The plugin refuses writes while the dispatcher lock is held.
 
-To follow the default branch, install the Git repository without a revision pin:
+### Install and enable the plugin
 
-```sh
-hermes plugins install u1-liquid/hermes-kanban-manual --no-enable
-hermes plugins doctor hermes-kanban-manual --ci
-hermes plugins enable hermes-kanban-manual --no-allow-tool-override
-hermes plugins auto-update
-```
-
-The last command reports the Gateway update policy. Check `hermes plugins check-updates --json` for Git tracking. To pin a reviewed revision instead, replace `COMMIT_SHA` with its full 40-character Git commit ID:
+To pin a reviewed revision, replace `COMMIT_SHA` with its full 40-character ID:
 
 ```sh
 hermes plugins install u1-liquid/hermes-kanban-manual --ref COMMIT_SHA --no-enable
+```
+
+To track the default branch instead, omit the pin:
+
+```sh
+hermes plugins install u1-liquid/hermes-kanban-manual --no-enable
+```
+
+After either install, run the checks and enable the plugin if they pass:
+
+```sh
 hermes plugins doctor hermes-kanban-manual --ci
 hermes plugins enable hermes-kanban-manual --no-allow-tool-override
 ```
 
-Start a fresh session with the Kanban toolset enabled. Use the profile assigned to the card. All calls require `board` (a named board other than `default`) and `task_id`.
+Use `hermes plugins auto-update` to view the Gateway's update policy and
+`hermes plugins check-updates --json` to check Git tracking.
 
-- `kanban_start`: mark a ready card as running. Save the returned `run_id`.
-- `kanban_pause`: pass the current `run_id` to park the card without a wake deadline. This does not stop a process.
-- `kanban_resume`: resume an indefinitely scheduled card and save the new `run_id`. If interrupted between unblocking and claiming, check whether the card is ready before using `kanban_start`.
-- `kanban_finish`: pass the current `run_id` and a nonempty, printable, single-line `summary`. URLs and Markdown links are allowed. Do not include `SCHEDULED_UNTIL` wake markers. Distinguish references from delivered PRs. Links do not replace required checks. Only finish verified work.
+## Work with a card
 
-Native claims still have an expiry timestamp. These tools do not renew claims or monitor processes. They reject managed workflows, goal mode and timed waits. Finish also rejects publication contracts, child links, or boards with pending todo, blocked or timed cards because native completion recalculates readiness across the board. Inspect the board on errors rather than forcing a transition.
+Open a fresh session with the `kanban` toolset enabled as the assigned profile.
+Pass `board` (a named board other than `default`) and `task_id` on every call.
 
-## Unified Offline Scan Integration & Legacy Watcher Retirement
+| Tool | When to use it | Run ID |
+| --- | --- | --- |
+| `kanban_start` | Start a ready card. | Save the returned `run_id`. |
+| `kanban_pause` | Park work indefinitely without stopping a process. | Pass the current `run_id`. |
+| `kanban_resume` | Resume a card parked without a deadline. | Replace the old `run_id` with the new one. |
+| `kanban_finish` | Close verified work with a `summary`. | Pass the current `run_id`. |
 
-The legacy in-memory original-session watcher (`_ManualWatchdog` / `_WatchBinding` in `__init__.py`) has been retired. `kanban_start` and `kanban_resume` no longer bind to an originating Gateway session, no longer attach a `watchdog` start-session binding payload to claim receipts, and no longer spawn an in-process background watcher loop. Pre-claim manual guards (`HERMES_KANBAN_TASK` / `HERMES_KANBAN_DB`, `dispatch_in_gateway: false`, `reconcile_orphans: false`, and `.dispatcher.lock`) remain enforced before claiming.
+For example, if you pause run `42` and resume as run `43`, finish with `43`.
+If a resume is interrupted, check the board first. Use `kanban_start` only if
+the card is back in `ready`.
 
-`plugin.yaml` and `watchdog.register_h1_tools` add `kanban_handoff`, `kanban_ack`, `kanban_progress`, and `kanban_manual_heartbeat` to the `kanban` toolset while preserving the existing four manual controls (`kanban_start`, `kanban_pause`, `kanban_resume`, `kanban_finish`) and leaving native `kanban_heartbeat` untouched. In host mode, `register(ctx)` binds the host tool runtime and wires the per-instance scan driver and delivery hooks only when a valid version-2 policy and owner scope hold, registers a single `host_unload` callback (`register_unload=False` on `register_h1_tools`), and spawns no background threads or tasks on registration.
+Write the finish summary on one nonempty, printable line. URLs and Markdown
+links are welcome. Distinguish reference links from PRs you delivered, and
+omit `SCHEDULED_UNTIL` markers. Links do not replace required checks.
 
-### Unified Scan Path (`watchdog.py`)
+<details>
+<summary>Why did a transition fail?</summary>
 
-When explicitly bound with offline/synthetic runtimes (`OfflineScanRuntime` and optional `OfflineH1Runtime`), `H1Coordinator.scan_once()` executes one unified, non-overlapping scan path composing the accepted sibling services (`card_predicate`, `episode_ledger`, and `handoff`):
+- Check the assignee, current run and dispatcher settings. The manual safeguards
+  (`HERMES_KANBAN_TASK` / `HERMES_KANBAN_DB`, `dispatch_in_gateway: false`, `reconcile_orphans: false`, and `.dispatcher.lock`) remain enforced before claiming.
+- Manual tools reject managed workflows, goal mode and timed waits. Native
+  claims still expire. The plugin does not renew them.
+- `kanban_finish` rejects publication contracts and child links. Hermes
+  recalculates readiness across the board on completion, so pending `todo`,
+  blocked or timed cards can also prevent finishing. Inspect the board rather
+  than forcing the transition.
+
+</details>
+
+## Reminders
+
+The watchdog checks the board, not the session that started the work. It can
+follow a run across Gateway restarts whether it began in Slack, through A2A
+or from the CLI. The four manual tools work without the watchdog.
+
+### Inactive cards
+
+The watchdog scans on connection and every **10 minutes** thereafter. After
+**15 minutes** without new progress, the next eligible scan rechecks the card
+and notifies the board's orchestrator. A run started at 10:00 with scans at
+10:10 and 10:20 first qualifies at 10:20 if nothing changes.
+
+Scans skip holds, pending approvals, unmet dependencies, scheduled or archived
+work and ambiguous runs. Expired claims alone do not trigger a reminder.
+
+The current owner can use `kanban_progress` with `run_id` and `evidence`, or
+post a marked comment after the run starts. For run `42`:
+
+```text
+[manual-progress run=42] Fixed the import error. The offline suite now passes.
+```
+
+The caller decides what counts as meaningful progress. The plugin compares
+whole payloads after Unicode normalization, case folding and whitespace
+cleanup. It does not interpret prose or call a model. A punctuation change
+can count as new evidence. Ordinary comments, repeats and heartbeats do not
+reset the timer.
+
+`kanban_manual_heartbeat` records a `note` after a verified inspection. It
+requires the orchestrator to be the assignee and to use the same session,
+board, tenant, card and run within 15 minutes. The inspection is single-use.
+The plugin leaves Hermes's native `kanban_heartbeat` unchanged.
+
+### Handoffs
+
+1. The sender calls `kanban_handoff` with the board, task and run IDs,
+   `request_id`, `recipient`, `report`, `summary`, `completed`, `remaining`
+   and `next_action`. Save the `handoff_id`.
+2. The plugin records the handoff **without sending an immediate message**.
+   The first attempt counts as unavailable. The recipient's plugin can send
+   a reminder after 15 minutes, with at most three attempts in total and at
+   least 15 minutes between attempts. Unserved recipients get no fallback
+   message through A2A.
+3. The recipient calls `kanban_ack` with `board`, `task_id`, `run_id` and
+   `handoff_id` to stop reminders. Delivery alone is not acknowledgement.
+
+## Operator setup
+
+Skip this section if you only need manual transitions. Without a valid policy
+and matching profile, the optional tools return `unqualified_binding`.
+
+### Configure the Gateway
+
+- Run one Gateway from the default profile with `gateway.multiplex_profiles: true`
+  and `plugins.isolation: in_process`. Check `served_profiles` in
+  `gateway_state.json` for each participating profile.
+- Leave `HERMES_PLUGIN_HOST_PROCESS`, `HERMES_KANBAN_TASK`, `HERMES_KANBAN_DB`,
+  `HERMES_KANBAN_HOME` and `HERMES_KANBAN_BOARD` unset. Verify both dispatch
+  settings above in the effective configuration for every profile.
+- Set `kanban.orchestrator_profile` in the default profile. A board-specific
+  `plugins.entries.hermes-kanban-manual.settings.boards.<slug>.orchestrator_profile`
+  takes precedence. If the root configuration cannot be read, stale-card
+  checks stop rather than reusing a cached destination.
+
+### Choose boards and recipients
+
+Set `plugins.entries.hermes-kanban-manual.settings.policy` on each participating
+profile. This example enables activity tools for one board and tenant. It does
+not configure message delivery.
+
+```yaml
+version: 2
+boards:
+  - board: example
+    tenant: example
+    activity_tools: true
+    h1_recipients: []
+```
+
+Use matching board and tenant values across profiles and cards. List allowed
+recipient profiles in `h1_recipients`. Use real profiles, not personas. A null
+tenant is only valid for stale checks with activity tools off and no recipients.
+
+### Verify delivery before rollout
+
+Back up the configuration before making approved live changes. For each
+orchestrator and recipient, configure `self_delivery.origin` with a dedicated,
+non-shared DM that already has a human message. Enable `allow_gateway_injection`
+only with approval. Check the adapter connection and hook registration.
+
+On a test board, confirm that one stale reminder reaches the orchestrator,
+that only the intended recipient gets the handoff reminder and that an ACK
+stops further reminders. Verify that card status stays unchanged. A missing
+or altered receipt means delivery is unknown, not permission to resend.
+
+## Technical reference
+
+<details>
+<summary>Scan behavior, validation rules and delivery errors</summary>
+
+The offline scan uses the same card, notification and handoff checks with
+synthetic data. It does not establish live delivery.
 
 - **Source-less & multi-board parity**: Evaluates running manual cards across approved `(board_identity, tenant)` scopes (`ApprovedBoardScope`) regardless of origin (`source=None`, `slack`, `a2a`, `cli`, or preexisting cards discovered across restarts), with no dependency on start-session memory. Unapproved boards, archived boards, holds, approvals, scheduled cards, unsatisfied parent dependencies, and ambiguous duplicate snapshots are skipped or rejected fail-closed. Claim TTL expiry alone does not trigger or block prompts.
 - **Exact stale threshold, progress, and checked heartbeat**: Enforces the exact 900s stale threshold (`899s` silent, `900s` eligible). Novel registered owner progress (`kanban_progress`) and explicit current-owner/current-run `[manual-progress run=<id>] <payload>` board comment markers postpone the quiet clock and rearm a new episode after 900s. Natural language interpretation belongs solely to the calling agent/LLM; the plugin never infers progress, intent, ACK, or status from prose and treats board progress payloads as opaque (deduplicating whole non-blank safe payloads after Unicode NFKC, casefold, and whitespace collapse; allowing CR, LF, and TAB while rejecting other non-printable characters and nested `[manual-*` protocol control markers). Ordinary comments, duplicate/replayed progress (including across storage reopen), and checked manual heartbeats (`kanban_manual_heartbeat`) never postpone stale prompts, never rearm episodes, never renew claim TTL, and never imply ACK.
@@ -59,14 +198,19 @@ When explicitly bound with offline/synthetic runtimes (`OfflineScanRuntime` and 
 - **Cadence, verified routes, safe prompts, and clean shutdown**: Runs on an absolute 600s scan cadence with no catch-up bursts and non-overlapping execution (`scan_in_progress`), fails closed on missing/unverified/mismatched assignee or recipient routes, emits bounded safe prompts containing only validated identifiers and non-escalation instructions, and quiesces/reconciles active scanner leases cleanly on `shutdown()`.
 - **Offline receipt honesty**: Offline/synthetic bindings never claim a live transport receipt (`live_receipt=false`, `live_receipt_claimed=false`).
 
-### Fail-Closed Behavior Absent Qualified Host Bindings
+### Tool validation and unavailable routes
 
 - **Tool handlers & `scan_once()`**: `kanban_handoff`, `kanban_ack`, `kanban_progress`, `kanban_manual_heartbeat`, and `H1Coordinator.scan_once()` fail closed with `code="unqualified_binding"` when invoked through host `register(ctx)` without a valid host policy and qualified owner scope. No live binding, synthetic fallback, or background loop is fabricated.
 - **Owner progress (`kanban_progress`)**: Requires strict named `board` (not `default`), `task_id`, positive integer `run_id`, and `evidence` (string or bounded mapping validated by `handoff`); rejects unknown fields and supplied identity/inspection fields; restricts writes to the current non-persona task owner with `task:progress` matching bound runtime scope and current run. Deduplicates replayed evidence across storage reopen, never ACKs or suppresses pending H1 reminders, never mutates lifecycle, and implies no free-text D2 eligibility.
 - **Checked manual liveness (`kanban_manual_heartbeat`)**: Requires strict named `board` (not `default`), `task_id`, positive integer `run_id`, and `note`; restricts writes to the current non-persona task owner with `task:heartbeat` matching bound runtime scope and current run; rejects unknown fields and supplied identity/inspection fields. Requires an independent prior service-issued inspection supplied through the trusted runtime inspection binding (never auto-created inside the handler, never inferred from `note`, never fabricated) and fails closed if missing, forged, or stale. Never renews claim TTL, never ACKs or suppresses pending H1 reminders, never advances `progress_seq` / `last_progress_at`, and never mutates task lifecycle.
 - **Unavailable notification routes**: Persistence, ACK state, and notification state are reported separately. Absent a verified route resolver and delivery sink, notification delivery reports `route_status="unavailable"`, `delivery_status="unavailable"`, `delivered=false`, and `transient=false`. Through registered host `kanban_handoff` (without granting `handoff:reminder_scan` to the sender), the admission transaction (separate from the preceding comment persistence transaction) commits a new immediate attempt `#1` directly as `failed`/`route_unavailable` with `resolved_at=admitted_at` and truthful unavailable/not-delivered/recorded notification fields (no second recording call); late manual `record_attempt_result` settlement returns `already_resolved` (`applied=false`) leaving `failed` unchanged, and idempotent replay makes no mutation. Ordinary `OfflineHandoffService.create_handoff` (outside the registered host tool runtime) still admits immediate `#1` as `in_flight` and requires explicit `record_attempt_result` settlement (preserving `no_authority` enforcement when `handoff:reminder_scan` is absent).
 
-### Host Adapter Prerequisites, Verification Mapping & Activation Gates
+</details>
+
+<details>
+<summary>Host prerequisites and corresponding automated tests</summary>
+
+### Host Adapter Prerequisites
 
 Plugin-only host adapters (`host_store.py`, `host_board.py`, `host_policy.py`, `host_delivery.py`, `host_driver.py`, wired from `__init__.py`) implement prerequisites 1–9 below and have been verified against an isolated Hermes Agent host pinned to commit `064c0c9df2d1df27a813b5978bcd11fd757dcb2d`. Absent valid per-profile policy or owner scope, host mode stays fail-closed at runtime (`unqualified_binding` or skipped ticks with visible reason codes). Operational activation and trial gates listed below (such as host commit pin/requalification, live `umask`/SQLite/dispatcher checks, `register_hook` availability, and the live non-shared DM framing trial) are operational prerequisites rather than automatic runtime refusals; live activation and configuration edits remain separately gated. Per-board tick outcomes are returned in the driver result, whereas `scan-status.json` is written to disk only for held boards.
 
@@ -112,7 +256,12 @@ Plugin-only host adapters (`host_store.py`, `host_board.py`, `host_policy.py`, `
    - **Satisfied (isolated)**: `tests/test_h1_seams_offline.py::test_reminder_recipient_filter_admits_only_own_handoffs`, `tests/test_h1_seams_offline.py::test_reminder_recipient_none_is_s1_behaviour`, `tests/test_h1_seams_offline.py::test_prior_attempt_read_error_is_labelled_and_not_sent`, `tests/test_h1_seams_offline.py::test_h1_only_scan_without_ledger_or_runner_lock`, `tests/test_driver_seams_offline.py::test_list_pending_sent_handoffs_is_grant_checked_read_only`, `tests/host/test_host_driver.py::test_host_h1_runtime_resolve_principal_is_card_scoped`, `tests/host/test_host_driver.py::test_held_slug_runs_scan_once_only_and_unheld_recipient_slug_runs_scan_h1_once_only`, `tests/host/test_host_driver.py::test_e4a3_recipient_board_with_unset_base_still_delivers_h1`, `tests/host/test_host_driver.py::test_scan_status_json_written_per_held_board`, `tests/host/test_host_local_receipt.py::test_h1_reminder_delivered_by_recipient_instance`, `tests/host/test_host_local_receipt.py::test_h1_recipient_not_served_zero_attempts_zero_inject_calls`, `tests/host/test_host_local_receipt.py::test_s7_p5_registered_unacked_handoff_due_scan_reaches_recipient`, `tests/host/test_host_local_receipt.py::test_s7_p5_controls_settled_positive_and_ack_suppression`, `tests/host/test_host_local_receipt.py::test_s7_p5_fences_genuine_in_flight_unknown_cap_and_cooldown`, `tests/host/test_host_local_receipt.py::test_s7_p5_registered_initial_receipt_state_replay_and_due_dispatch`, `tests/host/test_host_local_receipt.py::test_s7_p5_registered_late_settlement_already_resolved_and_ack_suppresses_due`, `tests/test_integration_offline.py::test_08_creation_post_commit_recording_errors_already_resolved_and_no_authority`.
    - **Activation / trial gate**: Each served H1 recipient must run inside the same multiplex gateway with `allow_gateway_injection: true`, a connected adapter, and a non-shared DM `self_delivery.origin` (unserved recipients fail closed with `h1_recipient_not_served` and zero new reminder attempts).
 
-### Verification Boundaries (Isolated Host vs Simulated vs Unexecuted Live Trial)
+</details>
+
+<details>
+<summary>Compatibility, test coverage and live checks</summary>
+
+### Verification Boundaries
 
 - **Host baseline pin & requalification gate**: Isolated host verification is pinned to Hermes Agent commit `064c0c9df2d1df27a813b5978bcd11fd757dcb2d`. At activation, live Hermes Agent `HEAD` must equal `064c0c9df2d1df27a813b5978bcd11fd757dcb2d`, or a passing isolated host-rebase requalification run (import-origin verification, full suite inventory match, and consumed-symbol compatibility check) must be completed against the newer `HEAD` first.
 - **Verified against real isolated Hermes host code (`064c0c9df2d1df27a813b5978bcd11fd757dcb2d`)**: Real `hermes_cli.kanban_db`, `kanban_db_boards` (including archive/recreate behavior where recreated boards inherit the archive tombstone's 1-second `created_at`), `kanban_db_dispatch._profile_exists_fn`, `config.load_config_readonly`, `config.read_user_config_raw`, `config_effective.load_root_config`/`RootConfigUnavailable`, `profiles.normalize_profile_name`/`profile_exists`, `plugin_isolation.isolation_mode`, `gateway.status.read_runtime_status`, `gateway.session_context`, `sqlite_support.read_only_db_uri`, `agent.redact.redact_for_egress`; real per-home `PluginManager`/`PluginContext`, real `publish_gateway_message_host`, real `GatewayPluginInjectionMixin._schedule_plugin_message_injection`, and real `AIAgent.run_conversation` executing `pre_llm_call` and `post_llm_call` hooks; real registered `kanban_handoff` -> recipient due reminder flow without manual settlement (separate from seeded ordinary-service manual-settlement exact-frame tests), held-only `scan-status.json` disk writes, and H1 delivery records omitting `source` (while stale-card records carry `source`); real SQLite files, `fcntl.flock`, `os.open`/`os.fchmod`/`os.lstat`/`os.replace`, and `umask` enforcement under isolated temp roots with nonlocal socket/DNS blocking.
@@ -124,24 +273,45 @@ Plugin-only host adapters (`host_store.py`, `host_board.py`, `host_policy.py`, `
   - Live read-only merged-config `dispatch_in_gateway: false` check across process home, default root, orchestrator homes, and served H1-recipient homes (plus confirming native dispatcher watcher boot-home resolution and absence of standalone dispatchers).
   - Live host `HEAD == 064c0c9df2d1df27a813b5978bcd11fd757dcb2d` pin check (or rebase requalification), live SQLite version and gateway `umask` check, separately approved live `config.yaml` edits with rollback snapshots, and independent isolated plugin loader/registration checks.
 
-## Test
+</details>
 
-To run the stdlib-only offline suite from the repository root (ignoring ambient `PYTHONPATH` via `-E`; no Hermes Agent installation or network required):
+## Tests
+
+Run these commands from the repository root.
+
+### Standard library only
+
+This suite ignores `PYTHONPATH` and needs neither Hermes nor network access.
 
 ```sh
-python3 -B -E -S -m unittest -v tests.test_activity_offline tests.test_driver_seams_offline tests.test_h1_seams_offline tests.test_handoff_offline tests.test_host_seams_offline tests.test_integration_offline tests.test_scan_offline
+python3 -B -E -S -m unittest -v \
+  tests.test_activity_offline tests.test_driver_seams_offline \
+  tests.test_h1_seams_offline tests.test_handoff_offline \
+  tests.test_host_seams_offline tests.test_integration_offline \
+  tests.test_scan_offline
 ```
 
-`tests/test_host_cadence_offline.py` and `tests/test_host_delivery_codec_offline.py` import Hermes Agent modules (`gateway`, `hermes_cli`, `agent`) and require a Hermes host environment with its dependencies rather than stdlib-only `-S` mode. See `.github/workflows/tests.yml` for the CI workflow's Hermes Agent selection. Separately, to run the host-required suites below, use an isolated Python environment with a compatible Hermes Agent host and its full dependencies installed; see Verification Boundaries above for the qualified host baseline and requalification gate. Run the cadence and codec suites from the repository root using two rooted `discover -s tests -p <filename>` commands so a host `tests` package on `sys.path` cannot shadow this repository's `tests/` directory, alongside card predicate and episode ledger coverage (`tests/test_episode_ledger.py` and the full `tests/test_*.py` discovery), the manual lifecycle control tests, the isolated host-adapter suites, and plugin doctor/CI validation:
+### With Hermes installed
+
+Use an isolated environment with Hermes Agent and its dependencies. See the
+[CI workflow](.github/workflows/tests.yml) for the version used in CI. Check
+the host compatibility notes above before deploying a different revision.
+
+```sh
+python -m unittest discover -s tests -p 'test_*.py' -v
+python -m unittest discover -s tests/host -p 'test_host_*.py' -v
+hermes plugins doctor . --ci
+python -m hermes_cli.main plugins validate . --json
+```
+
+To run individual suites, use rooted discovery so Hermes's own `tests`
+package cannot shadow this repository. Despite their names, the cadence and
+delivery codec suites import Hermes and cannot run with `-S`.
 
 ```sh
 python -m unittest discover -s tests -p test_host_cadence_offline.py -v
 python -m unittest discover -s tests -p test_host_delivery_codec_offline.py -v
-python -m unittest discover -s tests -p 'test_*.py' -v
 python -m unittest discover -s tests -p test_manual.py -v
-python -m unittest discover -s tests/host -p 'test_host_*.py' -v
-hermes plugins doctor . --ci
-python -m hermes_cli.main plugins validate . --json
 ```
 
 The manual tests create a temporary board and use the current profile name. They do not require a running Gateway.

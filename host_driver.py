@@ -10,7 +10,7 @@ dependencies and zero module-global mutable state:
     built only after the dispatcher guard passes), `H1Coordinator.scan_once(respect_cadence=False)`,
     observation of `lease_lost` deferral, and per-held-board `scan-status.json`
     with orchestrator, source, and read-only `h1_recipient_not_served` entries.
-  * Unheld H1 recipient path for policy slugs where `owner` is in `h1_recipients` and
+  * Unheld H1 recipient path for policy slugs with a non-null tenant scope where
     this instance does not hold `runner.lock`: board read and identity checks,
     `sync_task_state` projection, narrow `NarrowH1ScanRuntime`, and
     `H1Coordinator.scan_h1_once(...)` with no runner lock, no ledger lease, no ledger
@@ -248,7 +248,7 @@ def project_board_task_states(
     diagnostics: list[dict[str, Any]] = []
     seen_running_keys: set[tuple[str, str]] = set()
 
-    # 1. Approved running cards with a non-null tenant: sync_task_state with native run.
+    # 1. Approved running cards with a non-null tenant: validate authoritative board state inside write txn.
     for snap in running_snapshots:
         if snap.board_identity != slug or snap.board_archived:
             continue
@@ -268,7 +268,6 @@ def project_board_task_states(
         if type(assignee) is not str or not assignee.strip():
             continue
 
-        seen_running_keys.add((tenant, task.id))
         claim_token = (
             task.claim_lock
             if (type(task.claim_lock) is str and task.claim_lock.strip())
@@ -279,8 +278,48 @@ def project_board_task_states(
             now_ts=now_ts,
             approved_scopes=approved_scopes,
         )
+        still_running_in_board = [False]
+
+        def _running_snap_is_current(
+            _slug: str = slug,
+            _tenant: str = tenant,
+            _task_id: str = task.id,
+            _run_id: int = run_id,
+            _assignee: str = assignee,
+            _status: str = task.status,
+            _claim_token: str | None = claim_token,
+            _still_running: list[bool] = still_running_in_board,
+        ) -> bool:
+            fresh_snap = revalidator(_slug, _tenant, _task_id)
+            if (
+                fresh_snap is None
+                or not isinstance(fresh_snap, card_predicate.CardSnapshot)
+                or fresh_snap.board_archived
+                or fresh_snap.board_identity != _slug
+                or fresh_snap.task.id != _task_id
+                or fresh_snap.task.tenant != _tenant
+                or (fresh_snap.tenant is not None and fresh_snap.tenant != _tenant)
+            ):
+                return False
+            if fresh_snap.task.status == "running":
+                _still_running[0] = True
+            fresh_claim = (
+                fresh_snap.task.claim_lock
+                if (
+                    type(fresh_snap.task.claim_lock) is str
+                    and fresh_snap.task.claim_lock.strip()
+                )
+                else None
+            )
+            return (
+                fresh_snap.task.status == _status
+                and fresh_snap.task.current_run_id == _run_id
+                and fresh_snap.task.assignee == _assignee
+                and fresh_claim == _claim_token
+            )
+
         try:
-            activity_store.sync_task_state(
+            applied = activity_store._sync_task_state_if_current(
                 slug,
                 tenant,
                 task.id,
@@ -289,10 +328,24 @@ def project_board_task_states(
                 task.status,
                 claim_token,
                 hold_reason,
-                board_policy.h1_recipients,
+                is_current=_running_snap_is_current,
             )
-            projected_running.append(task.id)
+            if applied:
+                seen_running_keys.add((tenant, task.id))
+                projected_running.append(task.id)
+            else:
+                if still_running_in_board[0]:
+                    seen_running_keys.add((tenant, task.id))
+                diagnostics.append(
+                    {
+                        "code": "task_state_stale_snapshot",
+                        "board": slug,
+                        "tenant_id": tenant,
+                        "task_id": task.id,
+                    }
+                )
         except handoff.ValidationError as exc:
+            seen_running_keys.add((tenant, task.id))
             refused_cards[task.id] = str(exc)
             diagnostics.append(
                 {
@@ -313,41 +366,75 @@ def project_board_task_states(
         if board_policy is None or board_policy.tenant is None:
             continue
 
-        fresh_snap = revalidator(slug, stored.tenant_id, stored.task_id)
-        if fresh_snap is None:
-            diagnostics.append(
-                {
-                    "code": "task_state_card_missing",
-                    "board": slug,
-                    "tenant_id": stored.tenant_id,
-                    "task_id": stored.task_id,
-                }
-            )
-            continue
-
-        fresh_task = fresh_snap.task
-        owner_id = (
-            fresh_task.assignee
-            if (type(fresh_task.assignee) is str and fresh_task.assignee.strip())
-            else stored.owner_id
-        )
-        hold_reason = _extract_hold_reason(
-            fresh_snap,
-            now_ts=now_ts,
-            approved_scopes=approved_scopes,
-        )
         try:
-            activity_store.sync_task_state(
-                slug,
-                stored.tenant_id,
-                stored.task_id,
-                stored.current_manual_run_id,
-                owner_id,
-                fresh_task.status,
-                None,
-                hold_reason,
-                board_policy.h1_recipients,
-            )
+            with activity_store.transaction(write=True) as cur:
+                fresh_snap = revalidator(slug, stored.tenant_id, stored.task_id)
+                if fresh_snap is None:
+                    diagnostics.append(
+                        {
+                            "code": "task_state_card_missing",
+                            "board": slug,
+                            "tenant_id": stored.tenant_id,
+                            "task_id": stored.task_id,
+                        }
+                    )
+                    continue
+                if (
+                    not isinstance(fresh_snap, card_predicate.CardSnapshot)
+                    or fresh_snap.board_archived
+                    or fresh_snap.board_identity != slug
+                    or fresh_snap.task.id != stored.task_id
+                    or fresh_snap.task.tenant != stored.tenant_id
+                    or (
+                        fresh_snap.tenant is not None
+                        and fresh_snap.tenant != stored.tenant_id
+                    )
+                    or fresh_snap.task.status == "running"
+                ):
+                    continue
+
+                cur_row = cur.execute(
+                    """
+                    SELECT current_manual_run_id, owner_id
+                    FROM task_state
+                    WHERE board_id = ? AND tenant_id = ? AND task_id = ?
+                    """,
+                    (slug, stored.tenant_id, stored.task_id),
+                ).fetchone()
+                if cur_row is None:
+                    continue
+                fresh_task = fresh_snap.task
+                owner_id = (
+                    fresh_task.assignee
+                    if (type(fresh_task.assignee) is str and fresh_task.assignee.strip())
+                    else cur_row["owner_id"]
+                )
+                hold_reason = _extract_hold_reason(
+                    fresh_snap,
+                    now_ts=now_ts,
+                    approved_scopes=approved_scopes,
+                )
+                activity_store._prepare_sync_task_state_args(
+                    slug,
+                    stored.tenant_id,
+                    stored.task_id,
+                    cur_row["current_manual_run_id"],
+                    owner_id,
+                    fresh_task.status,
+                    None,
+                    hold_reason,
+                )
+                activity_store._apply_sync_task_state_in_cursor(
+                    cur,
+                    board_id=slug,
+                    tenant_id=stored.tenant_id,
+                    task_id=stored.task_id,
+                    current_manual_run_id=cur_row["current_manual_run_id"],
+                    owner_id=owner_id,
+                    status=fresh_task.status,
+                    claim_token=None,
+                    hold_reason=hold_reason,
+                )
             projected_left.append(stored.task_id)
         except handoff.ValidationError as exc:
             refused_cards[stored.task_id] = str(exc)
@@ -400,6 +487,7 @@ def build_card_h1_runtimes(
         return CardH1MintResult((), {}, guard_reason)
 
     # Filter candidate approved running cards with non-null tenant eligible under Condition 2.
+    del is_runner
     candidates: list[tuple[card_predicate.CardSnapshot, str, int, str]] = []
     for snap in running_snapshots:
         if snap.board_identity != slug or snap.board_archived:
@@ -412,9 +500,6 @@ def build_card_h1_runtimes(
             continue
         board_policy = policy.find_board_entry(slug, tenant)
         if board_policy is None or board_policy.tenant is None:
-            continue
-        # Condition 2: recipient path (owner in h1_recipients) OR runner path.
-        if not (is_runner or owner in board_policy.h1_recipients):
             continue
         run_id = task.current_run_id
         if type(run_id) is not int or run_id <= 0:
@@ -458,7 +543,6 @@ def build_card_h1_runtimes(
                 task_id=task_id,
                 manual_run_id=run_id,
             ),
-            grants=frozenset({handoff.GRANT_REMINDER_SCAN}),
             persona_id=None,
         )
 
@@ -487,6 +571,7 @@ class _HeldBoardState:
     runner_lease: host_board.BoardRunnerLease
     board_store: host_store.BoardStore
     board_service: handoff.OfflineHandoffService
+    scan_runtime: watchdog.OfflineScanRuntime
     coordinator: watchdog.H1Coordinator
     scanner_id: str
     snapshot_provider: Callable[[], tuple[card_predicate.CardSnapshot, ...]]
@@ -811,6 +896,7 @@ class HostDriverEngine:
                 runner_lease=runner_lease,
                 board_store=board_store,
                 board_service=board_service,
+                scan_runtime=scan_rt,
                 coordinator=coord,
                 scanner_id=scanner_id,
                 snapshot_provider=snapshot_provider,
@@ -854,6 +940,7 @@ class HostDriverEngine:
                 }
         else:
             state.board_store.check_board_identity()
+            state.scan_runtime.update_approved_scopes(policy.approved_scopes())
 
         now_ts = self._safe_now()
         if now_ts is None:
@@ -972,7 +1059,7 @@ class HostDriverEngine:
         owner: str,
         policy: host_policy.HostPolicy,
     ) -> dict[str, Any]:
-        """H1-only sub-step for an unheld policy slug where owner is in h1_recipients.
+        """H1-only sub-step for an unheld policy slug with a non-null tenant scope.
 
         Takes no runner.lock, no ledger lease, no ledger connection, and never calls
         the orchestrator resolver.
@@ -1206,14 +1293,14 @@ class HostDriverEngine:
                     "orchestrator_source": orch_res.source,
                 }
 
-        # Phase 2: H1-only sub-step for unheld policy slugs where owner is in h1_recipients.
+        # Phase 2: H1-only sub-step for unheld policy slugs with a non-null tenant scope.
         for slug in enumerated_slugs:
             if self._stopped:
                 break
             if slug in self._held_boards:
                 continue
             entries = policy.entries_for_board(slug)
-            if not any(owner in entry.h1_recipients for entry in entries):
+            if not any(entry.tenant is not None for entry in entries):
                 continue
 
             base_entry = dict(board_results.get(slug, {}))
@@ -1643,14 +1730,44 @@ class _TransientBoardActivityStore:
             board_store.close()
 
 
-def _unique_board_policy(
-    policy: host_policy.HostPolicy,
+def _resolve_authorized_card(
+    scope: host_policy.PluginScope,
+    *,
     board: str,
-) -> host_policy.BoardPolicy | None:
-    entries = policy.entries_for_board(board)
-    if len(entries) != 1 or entries[0].tenant is None:
+    task_id: str,
+    run_id: int,
+    revalidator: Callable[[str, str | None, str], card_predicate.CardSnapshot | None],
+    expected_bound: handoff.PrincipalContext | None,
+    operation: str | None,
+    raise_on_revalidator_error: bool,
+) -> tuple[
+    host_policy.HostPolicy,
+    host_policy.BoardPolicy,
+    card_predicate.CardSnapshot,
+    str,
+] | None:
+    pol_res = host_policy.load_policy(scope, at_register=False, check_session=True)
+    if not pol_res.ok or pol_res.policy is None:
         return None
-    return entries[0]
+    policy = pol_res.policy
+    auth = host_policy._resolve_card_auth(
+        scope,
+        policy,
+        board=board,
+        task_id=task_id,
+        run_id=run_id,
+        snapshot_revalidator=revalidator,
+        raise_on_revalidator_error=raise_on_revalidator_error,
+    )
+    enforced = host_policy._enforce_bound_card_auth(
+        auth,
+        expected_bound=expected_bound,
+        operation=operation,
+    )
+    if enforced is None:
+        return None
+    board_policy, snap, tenant = enforced
+    return (policy, board_policy, snap, tenant)
 
 
 def build_host_tool_runtime(
@@ -1677,98 +1794,11 @@ def build_host_tool_runtime(
             return engine._clock()
         return time.time()
 
-    def _resolve_service(
-        board: str,
-        task_id: str,
-        run_id: int,
-    ) -> handoff.OfflineHandoffService | None:
-        pol_res = host_policy.load_policy(scope, at_register=False, check_session=True)
-        if not pol_res.ok or pol_res.policy is None:
-            return None
-        policy = pol_res.policy
-        board_policy = _unique_board_policy(policy, board)
-        if board_policy is None or board_policy.tenant is None:
-            return None
-        tenant = board_policy.tenant
-
+    def _check_held_board_identity(board: str, held_state: Any) -> None:
         try:
-            snap = revalidator(board, tenant, task_id)
-        except Exception as exc:
-            raise handoff.HandoffError(
-                f"Board snapshot unavailable for {board!r}: {exc}",
-                code="storage_unavailable",
-            ) from exc
-        if (
-            snap is None
-            or not isinstance(snap, card_predicate.CardSnapshot)
-            or snap.board_archived
-            or snap.task.tenant != tenant
-            or snap.task.status not in ("running", "in_progress")
-            or snap.task.current_run_id != run_id
-            or type(snap.task.assignee) is not str
-            or not snap.task.assignee.strip()
-        ):
-            return None
-
-        raw_now = _read_clock()
-        if not _is_positive_finite(raw_now):
-            return None
-        now_ts = float(raw_now)
-        claim_token = (
-            snap.task.claim_lock
-            if (type(snap.task.claim_lock) is str and snap.task.claim_lock.strip())
-            else None
-        )
-        hold_reason = _extract_hold_reason(
-            snap,
-            now_ts=now_ts,
-            approved_scopes=frozenset(policy.approved_scopes()),
-        )
-
-        held_state = (
-            engine._held_boards.get(board)
-            if (engine is not None and not engine.stopped)
-            else None
-        )
-        if (
-            held_state is not None
-            and not getattr(held_state.board_store, "_closed", False)
-            and held_state.board_store.activity_store is not None
-        ):
-            try:
-                held_state.board_store.check_board_identity()
-                held_state.board_store.activity_store.sync_task_state(
-                    board,
-                    tenant,
-                    task_id,
-                    run_id,
-                    snap.task.assignee,
-                    snap.task.status,
-                    claim_token,
-                    hold_reason,
-                    board_policy.h1_recipients,
-                )
-            except handoff.HandoffError:
-                raise
-            except Exception as exc:
-                if (
-                    getattr(exc, "tool_error_code", None) == "storage_unavailable"
-                    or isinstance(exc, sqlite3.Error)
-                ):
-                    raise handoff.HandoffError(
-                        f"Board storage unavailable for {board!r}: {exc}",
-                        code="storage_unavailable",
-                    ) from exc
-                raise
-            return held_state.board_service
-
-        try:
-            board_store = store_opener(
-                board,
-                open_ledger=False,
-                open_activity=True,
-                open_receiver=False,
-            )
+            held_state.board_store.check_board_identity()
+        except handoff.HandoffError:
+            raise
         except Exception as exc:
             if (
                 getattr(exc, "tool_error_code", None) == "storage_unavailable"
@@ -1779,67 +1809,265 @@ def build_host_tool_runtime(
                     code="storage_unavailable",
                 ) from exc
             raise
-        try:
-            try:
-                board_store.check_board_identity()
-                if board_store.activity_store is None:
-                    raise handoff.HandoffError(
-                        f"Activity store unavailable for {board!r}",
-                        code="storage_unavailable",
-                    )
-                board_store.activity_store.sync_task_state(
-                    board,
-                    tenant,
-                    task_id,
-                    run_id,
-                    snap.task.assignee,
-                    snap.task.status,
-                    claim_token,
-                    hold_reason,
-                    board_policy.h1_recipients,
-                )
-            except handoff.HandoffError:
-                raise
-            except Exception as exc:
-                if (
-                    getattr(exc, "tool_error_code", None) == "storage_unavailable"
-                    or isinstance(exc, sqlite3.Error)
-                ):
-                    raise handoff.HandoffError(
-                        f"Board storage unavailable for {board!r}: {exc}",
-                        code="storage_unavailable",
-                    ) from exc
-                raise
-        finally:
-            board_store.close()
+
+    def _active_held_state(board: str) -> Any | None:
+        held_state = (
+            engine._held_boards.get(board)
+            if (engine is not None and not engine.stopped)
+            else None
+        )
+        if (
+            held_state is not None
+            and not getattr(held_state.board_store, "_closed", False)
+            and held_state.board_store.activity_store is not None
+        ):
+            return held_state
+        return None
+
+    def _sync_resolved_card_in_cursor(
+        cur: sqlite3.Cursor,
+        *,
+        board: str,
+        task_id: str,
+        run_id: int,
+        policy: host_policy.HostPolicy,
+        board_policy: host_policy.BoardPolicy,
+        snap: card_predicate.CardSnapshot,
+        tenant: str,
+    ) -> None:
+        if type(snap.task.assignee) is not str or not snap.task.assignee.strip():
+            raise handoff.HandoffError(
+                "Qualified persistent H1 storage service is unavailable",
+                code="unqualified_binding",
+            )
+        raw_now = _read_clock()
+        if not _is_positive_finite(raw_now):
+            raise handoff.HandoffError(
+                "Qualified persistent H1 storage service is unavailable",
+                code="unqualified_binding",
+            )
+        now_ts = float(raw_now)
+        claim_token = (
+            snap.task.claim_lock
+            if (type(snap.task.claim_lock) is str and snap.task.claim_lock.strip())
+            else None
+        )
+        eval_snap = (
+            snap
+            if snap.tenant == tenant
+            else card_predicate.CardSnapshot(
+                board_identity=snap.board_identity,
+                tenant=tenant,
+                task=snap.task,
+                runs=snap.runs,
+                comments=snap.comments,
+                unsatisfied_parents=snap.unsatisfied_parents,
+                board_archived=snap.board_archived,
+            )
+        )
+        hold_reason = _extract_hold_reason(
+            eval_snap,
+            now_ts=now_ts,
+            approved_scopes=frozenset(policy.approved_scopes()),
+        )
+        del board_policy
+        handoff.SQLiteHandoffStore._sync_task_state_in_cursor(
+            cur,
+            board,
+            tenant,
+            task_id,
+            run_id,
+            snap.task.assignee,
+            snap.task.status,
+            claim_token,
+            hold_reason,
+        )
+
+    def _resolve_service_impl(
+        board: str,
+        task_id: str,
+        run_id: int,
+        *,
+        expected_bound: handoff.PrincipalContext | None,
+        operation: str | None,
+    ) -> handoff.OfflineHandoffService | None:
+        resolved = _resolve_authorized_card(
+            scope,
+            board=board,
+            task_id=task_id,
+            run_id=run_id,
+            revalidator=revalidator,
+            expected_bound=expected_bound,
+            operation=operation,
+            raise_on_revalidator_error=True,
+        )
+        if resolved is None:
+            return None
+        _policy, _board_policy, snap, _tenant = resolved
+        if type(snap.task.assignee) is not str or not snap.task.assignee.strip():
+            return None
+
+        raw_now = _read_clock()
+        if not _is_positive_finite(raw_now):
+            return None
+
+        held_state = _active_held_state(board)
+        if held_state is not None:
+            _check_held_board_identity(board, held_state)
+            return held_state.board_service
 
         return handoff.OfflineHandoffService(
             _TransientBoardActivityStore(board, store_opener),
             _ClockAdapter(_read_clock),
         )
 
+    def _resolve_service(
+        board: str,
+        task_id: str,
+        run_id: int,
+    ) -> handoff.OfflineHandoffService | None:
+        return _resolve_service_impl(
+            board,
+            task_id,
+            run_id,
+            expected_bound=None,
+            operation=None,
+        )
+
+    def _resolve_service_bound(
+        bound: handoff.PrincipalContext,
+        operation: str,
+    ) -> handoff.OfflineHandoffService | None:
+        return _resolve_service_impl(
+            bound.scope.board_id,
+            bound.scope.task_id,
+            bound.scope.manual_run_id,
+            expected_bound=bound,
+            operation=operation,
+        )
+
+    def _make_bound_write_preparer(
+        bound: handoff.PrincipalContext,
+        operation: str,
+    ) -> Callable[[sqlite3.Cursor], None]:
+        board = bound.scope.board_id
+        task_id = bound.scope.task_id
+        run_id = bound.scope.manual_run_id
+
+        def _prepare_write(cur: sqlite3.Cursor) -> None:
+            held_state = _active_held_state(board)
+            if held_state is not None:
+                _check_held_board_identity(board, held_state)
+            resolved = _resolve_authorized_card(
+                scope,
+                board=board,
+                task_id=task_id,
+                run_id=run_id,
+                revalidator=revalidator,
+                expected_bound=bound,
+                operation=operation,
+                raise_on_revalidator_error=True,
+            )
+            if resolved is None:
+                raise handoff.HandoffError(
+                    "Qualified persistent H1 storage service is unavailable",
+                    code="unqualified_binding",
+                )
+            policy, board_policy, snap, tenant = resolved
+            _sync_resolved_card_in_cursor(
+                cur,
+                board=board,
+                task_id=task_id,
+                run_id=run_id,
+                policy=policy,
+                board_policy=board_policy,
+                snap=snap,
+                tenant=tenant,
+            )
+
+        return _prepare_write
+
     scoped_inspection: Callable[[str, str, int], handoff.SyntheticInspection | None] | None = None
+    bound_inspection: Callable[[handoff.PrincipalContext, str], handoff.SyntheticInspection | None] | None = None
+    verified_inspection_consumer: Callable[[handoff.PrincipalContext, str], handoff.SyntheticInspection | None] | None = None
     if delivery is not None:
+
+        def _resolve_inspection_impl(
+            board: str,
+            task_id: str,
+            run_id: int,
+            *,
+            expected_bound: handoff.PrincipalContext | None,
+            operation: str,
+            raise_on_unavailable: bool,
+        ) -> handoff.SyntheticInspection | None:
+            resolved = _resolve_authorized_card(
+                scope,
+                board=board,
+                task_id=task_id,
+                run_id=run_id,
+                revalidator=revalidator,
+                expected_bound=expected_bound,
+                operation=operation,
+                raise_on_revalidator_error=False,
+            )
+            if resolved is None:
+                if raise_on_unavailable:
+                    raise handoff.HandoffError(
+                        "Qualified bound inspection context is unavailable",
+                        code="unqualified_binding",
+                    )
+                return None
+            _, _, _, tenant = resolved
+            return delivery.consume_heartbeat_inspection(
+                board=board,
+                tenant=tenant,
+                task_id=task_id,
+                run_id=run_id,
+            )
 
         def _resolve_inspection(
             board: str,
             task_id: str,
             run_id: int,
         ) -> handoff.SyntheticInspection | None:
-            pol_res = host_policy.load_policy(scope, at_register=False, check_session=True)
-            if not pol_res.ok or pol_res.policy is None:
-                return None
-            board_policy = _unique_board_policy(pol_res.policy, board)
-            if board_policy is None or board_policy.tenant is None:
-                return None
+            return _resolve_inspection_impl(
+                board,
+                task_id,
+                run_id,
+                expected_bound=None,
+                operation=watchdog.OP_MANUAL_HEARTBEAT,
+                raise_on_unavailable=False,
+            )
+
+        def _resolve_inspection_bound(
+            bound: handoff.PrincipalContext,
+            operation: str,
+        ) -> handoff.SyntheticInspection | None:
+            return _resolve_inspection_impl(
+                bound.scope.board_id,
+                bound.scope.task_id,
+                bound.scope.manual_run_id,
+                expected_bound=bound,
+                operation=operation,
+                raise_on_unavailable=True,
+            )
+
+        def _consume_inspection_verified(
+            bound: handoff.PrincipalContext,
+            operation: str,
+        ) -> handoff.SyntheticInspection | None:
+            del operation
             return delivery.consume_heartbeat_inspection(
-                board=board,
-                tenant=board_policy.tenant,
-                task_id=task_id,
-                run_id=run_id,
+                board=bound.scope.board_id,
+                tenant=bound.scope.tenant_id,
+                task_id=bound.scope.task_id,
+                run_id=bound.scope.manual_run_id,
             )
 
         scoped_inspection = _resolve_inspection
+        bound_inspection = _resolve_inspection_bound
+        verified_inspection_consumer = _consume_inspection_verified
 
     runtime = host_policy.build_host_h1_runtime(
         scope,
@@ -1854,6 +2082,12 @@ def build_host_tool_runtime(
         scoped_inspection_resolver=scoped_inspection,
     )
     if runtime is not None:
+        runtime._set_bound_resolvers(
+            bound_service_resolver=_resolve_service_bound,
+            bound_inspection_resolver=bound_inspection,
+            bound_write_preparer=_make_bound_write_preparer,
+            verified_inspection_consumer=verified_inspection_consumer,
+        )
         runtime._enable_immediate_route_unavailable()
     return runtime
 
@@ -1902,9 +2136,9 @@ def wire_host_driver(ctx: Any) -> HostDriverRegistration:
     policy = pol_res.policy
 
     if policy.self_delivery is None:
-        if any(owner in entry.h1_recipients for entry in policy.boards):
+        if any(entry.tenant is not None for entry in policy.boards):
             logger.warning(
-                "self_delivery_unconfigured: owner=%s listed in h1_recipients without self_delivery",
+                "self_delivery_unconfigured: owner=%s configured with tenant boards without self_delivery",
                 owner,
             )
         tool_runtime = build_host_tool_runtime(scope=scope, engine=None, delivery=None)

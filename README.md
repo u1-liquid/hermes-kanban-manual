@@ -78,7 +78,7 @@ Set `kanban.orchestrator_profile` in the default profile and confirm that the
 Gateway serves the orchestrator and all recipients.
 
 On each participating profile, set `plugins.entries.hermes-kanban-manual.settings.policy`.
-This example enables activity tools for one board, without message delivery:
+This example enables activity tools for one board:
 
 ```yaml
 version: 2
@@ -86,11 +86,9 @@ boards:
   - board: example
     tenant: example
     activity_tools: true
-    h1_recipients: []
 ```
 
-Match the tenant to the cards and list allowed recipient profiles in
-`h1_recipients`. For delivery, each receiving profile needs an approved
+Match the tenant to the cards. For delivery, each receiving profile needs an approved
 `allow_gateway_injection: true` setting and a `self_delivery.origin` pointing
 to a dedicated DM with a prior human message. Test routing and acknowledgement
 on a test board before enabling live reminders.

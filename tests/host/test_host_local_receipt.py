@@ -678,8 +678,6 @@ class HostLocalReceiptTests(unittest.TestCase):
                 lines.append(f"            - board: {b['board']}")
                 tenant = b.get("tenant")
                 lines.append(f"              tenant: {'null' if tenant is None else tenant}")
-                recips = b.get("h1_recipients", [])
-                lines.append("              h1_recipients: [" + ", ".join(recips) + "]")
                 act = b.get("activity_tools", True)
                 lines.append(f"              activity_tools: {'true' if act else 'false'}")
             if self_delivery_origin is not None:
@@ -805,12 +803,10 @@ class HostLocalReceiptTests(unittest.TestCase):
         served: list[str] | None = None,
         orch_allow_inject: bool = True,
         recipient_allow_inject: bool = True,
-        h1_recipients: list[str] | None = None,
     ) -> list[str]:
         served_list = ["default", "orch", "assignee", "recipient", "other"] if served is None else list(served)
-        recips = ["recipient"] if h1_recipients is None else list(h1_recipients)
         boards_cfg = [
-            {"board": board, "tenant": tenant, "h1_recipients": recips, "activity_tools": True}
+            {"board": board, "tenant": tenant, "activity_tools": True}
         ]
         # Root (default) holds the real orchestrator source; non-default homes carry decoys.
         self._write_profile_config(
@@ -1220,7 +1216,7 @@ class HostLocalReceiptTests(unittest.TestCase):
         self._write_profile_config(
             "orch",
             allow_gateway_injection=False,
-            policy_boards=[{"board": "board-pre", "tenant": "t-pre", "h1_recipients": [], "activity_tools": True}],
+            policy_boards=[{"board": "board-pre", "tenant": "t-pre", "activity_tools": True}],
             self_delivery_origin={"platform": "slack", "chat_id": "C-SYN-ORCH"},
         )
         with self._enter_profile("orch"):
@@ -1229,7 +1225,7 @@ class HostLocalReceiptTests(unittest.TestCase):
         self._write_profile_config(
             "orch",
             allow_gateway_injection=True,
-            policy_boards=[{"board": "board-pre", "tenant": "t-pre", "h1_recipients": [], "activity_tools": True}],
+            policy_boards=[{"board": "board-pre", "tenant": "t-pre", "activity_tools": True}],
             self_delivery_origin={"platform": "slack", "chat_id": "C-SYN-ORCH"},
         )
 
@@ -1525,7 +1521,7 @@ class HostLocalReceiptTests(unittest.TestCase):
                 self._write_profile_config(
                     "default",
                     orchestrator_profile="other",
-                    policy_boards=[{"board": "board-reval", "tenant": "t-reval", "h1_recipients": [], "activity_tools": True}],
+                    policy_boards=[{"board": "board-reval", "tenant": "t-reval", "activity_tools": True}],
                     self_delivery_origin={"platform": "slack", "chat_id": "C-SYN-DEFAULT"},
                 )
             return snap
@@ -1563,7 +1559,7 @@ class HostLocalReceiptTests(unittest.TestCase):
             self._write_profile_config(
                 "default",
                 orchestrator_profile="",
-                policy_boards=[{"board": "board-reval", "tenant": "t-reval", "h1_recipients": [], "activity_tools": True}],
+                policy_boards=[{"board": "board-reval", "tenant": "t-reval", "activity_tools": True}],
                 self_delivery_origin={"platform": "slack", "chat_id": "C-SYN-DEFAULT"},
             )
             route = deliv_orch.resolve_route("assignee", "board-reval", "t-reval", "t_55555555", 1)
@@ -1595,7 +1591,7 @@ class HostLocalReceiptTests(unittest.TestCase):
         hd_mod = _import_mod("host_delivery")
 
         served = self._setup_standard_profiles(
-            board="board-h1", tenant="t-h1", base_orch="orch", h1_recipients=["recipient"]
+            board="board-h1", tenant="t-h1", base_orch="orch"
         )
         self._create_board("board-h1")
         self._insert_running_card(
@@ -1612,13 +1608,12 @@ class HostLocalReceiptTests(unittest.TestCase):
         with hs.open_board_store("board-h1", open_ledger=False, open_activity=True, open_receiver=False) as bs:
             assert bs.activity_store is not None
             bs.activity_store.sync_task_state(
-                "board-h1", "t-h1", "t_66666666", 1, "assignee", "running", "manual:assignee", None, ("recipient",)
+                "board-h1", "t-h1", "t_66666666", 1, "assignee", "running", "manual:assignee", None
             )
             svc = ho.OfflineHandoffService(bs.activity_store, clock)
             send_ctx = ho.PrincipalContext(
                 principal_id="assignee",
                 scope=ho.Scope("board-h1", "t-h1", "t_66666666", 1),
-                grants=frozenset({ho.GRANT_HANDOFF_SEND}),
             )
             h_res = svc.create_handoff(
                 send_ctx,
@@ -1636,7 +1631,6 @@ class HostLocalReceiptTests(unittest.TestCase):
             scan_ctx = ho.PrincipalContext(
                 principal_id="assignee",
                 scope=ho.Scope("board-h1", "t-h1", "t_66666666", 1),
-                grants=frozenset({ho.GRANT_REMINDER_SCAN}),
             )
             svc.record_attempt_result(
                 scan_ctx,
@@ -1655,7 +1649,6 @@ class HostLocalReceiptTests(unittest.TestCase):
             prog_ctx = ho.PrincipalContext(
                 principal_id="assignee",
                 scope=ho.Scope("board-h1", "t-h1", "t_66666666", 1),
-                grants=frozenset({ho.GRANT_PROGRESS_WRITE}),
             )
             svc.record_progress(prog_ctx, evidence="alive-at-800")
 
@@ -1722,7 +1715,6 @@ class HostLocalReceiptTests(unittest.TestCase):
             tenant="t-unserv",
             base_orch="orch",
             served=["default", "orch", "assignee", "other"],
-            h1_recipients=["recipient"],
         )
         bdir = self._create_board("board-unserv")
         self._insert_running_card(
@@ -1738,13 +1730,12 @@ class HostLocalReceiptTests(unittest.TestCase):
         with hs.open_board_store("board-unserv", open_ledger=False, open_activity=True, open_receiver=False) as bs:
             assert bs.activity_store is not None
             bs.activity_store.sync_task_state(
-                "board-unserv", "t-unserv", "t_77777777", 1, "assignee", "running", "manual:assignee", None, ("recipient",)
+                "board-unserv", "t-unserv", "t_77777777", 1, "assignee", "running", "manual:assignee", None
             )
             svc = ho.OfflineHandoffService(bs.activity_store, clock)
             send_ctx = ho.PrincipalContext(
                 principal_id="assignee",
                 scope=ho.Scope("board-unserv", "t-unserv", "t_77777777", 1),
-                grants=frozenset({ho.GRANT_HANDOFF_SEND}),
             )
             h_res = svc.create_handoff(
                 send_ctx,
@@ -2072,7 +2063,7 @@ class HostLocalReceiptTests(unittest.TestCase):
         self._write_profile_config(
             "default",
             orchestrator_profile="other",
-            policy_boards=[{"board": "board-unmap", "tenant": "t-unmap", "h1_recipients": [], "activity_tools": True}],
+            policy_boards=[{"board": "board-unmap", "tenant": "t-unmap", "activity_tools": True}],
             self_delivery_origin={"platform": "slack", "chat_id": "C-SYN-DEFAULT"},
         )
         self._write_gateway_state(["default", "orch", "assignee"])
@@ -2096,7 +2087,7 @@ class HostLocalReceiptTests(unittest.TestCase):
         # (a) Unheld H1 scenario: scan_h1_once in flight on unheld board, unload/stop before deliver.
         with self.subTest(case="h1_unheld_unload_before_deliver"):
             served = self._setup_standard_profiles(
-                board="board-stop-h1", tenant="t-stop-h1", base_orch="orch", h1_recipients=["recipient"]
+                board="board-stop-h1", tenant="t-stop-h1", base_orch="orch"
             )
             self._create_board("board-stop-h1")
             self._insert_running_card(
@@ -2106,13 +2097,12 @@ class HostLocalReceiptTests(unittest.TestCase):
             with hs.open_board_store("board-stop-h1", open_ledger=False, open_activity=True, open_receiver=False) as bs:
                 assert bs.activity_store is not None
                 bs.activity_store.sync_task_state(
-                    "board-stop-h1", "t-stop-h1", "t_bb001122", 1, "assignee", "running", "manual:assignee", None, ("recipient",)
+                    "board-stop-h1", "t-stop-h1", "t_bb001122", 1, "assignee", "running", "manual:assignee", None
                 )
                 svc = ho.OfflineHandoffService(bs.activity_store, clock)
                 send_ctx = ho.PrincipalContext(
                     principal_id="assignee",
                     scope=ho.Scope("board-stop-h1", "t-stop-h1", "t_bb001122", 1),
-                    grants=frozenset({ho.GRANT_HANDOFF_SEND}),
                 )
                 h_res = svc.create_handoff(
                     send_ctx,
@@ -2130,7 +2120,6 @@ class HostLocalReceiptTests(unittest.TestCase):
                 scan_ctx = ho.PrincipalContext(
                     principal_id="assignee",
                     scope=ho.Scope("board-stop-h1", "t-stop-h1", "t_bb001122", 1),
-                    grants=frozenset({ho.GRANT_REMINDER_SCAN}),
                 )
                 svc.record_attempt_result(
                     scan_ctx,
@@ -2272,8 +2261,8 @@ class HostLocalReceiptTests(unittest.TestCase):
 
         served = ["default", "orch", "assignee", "recipient", "other"]
         boards_cfg = [
-            {"board": "board-hb-a", "tenant": "t-hb-a", "h1_recipients": ["recipient"], "activity_tools": True},
-            {"board": "board-hb-b", "tenant": "t-hb-b", "h1_recipients": ["recipient"], "activity_tools": True},
+            {"board": "board-hb-a", "tenant": "t-hb-a", "activity_tools": True},
+            {"board": "board-hb-b", "tenant": "t-hb-b", "activity_tools": True},
         ]
         self._write_profile_config(
             "default",
@@ -2490,7 +2479,6 @@ class HostLocalReceiptTests(unittest.TestCase):
         read_ctx = ho.PrincipalContext(
             principal_id="orch",
             scope=ho.Scope("board-hb-a", "t-hb-a", "t_6b100001", 1),
-            grants=frozenset({ho.GRANT_HANDOFF_SEND}),
         )
         self.assertFalse(svc_a.get_handoff(read_ctx, hid).acked)
 
@@ -2642,8 +2630,8 @@ class HostLocalReceiptTests(unittest.TestCase):
 
         served = ["default", "orch", "assignee", "recipient", "other"]
         boards_cfg = [
-            {"board": "board-held-bf", "tenant": "t-held-bf", "h1_recipients": ["recipient"], "activity_tools": True},
-            {"board": "board-unheld-bf", "tenant": "t-unheld-bf", "h1_recipients": ["recipient"], "activity_tools": True},
+            {"board": "board-held-bf", "tenant": "t-held-bf", "activity_tools": True},
+            {"board": "board-unheld-bf", "tenant": "t-unheld-bf", "activity_tools": True},
         ]
         self._write_profile_config(
             "default",
@@ -2886,7 +2874,7 @@ class HostLocalReceiptTests(unittest.TestCase):
 
         served = ["default", "orch", "assignee", "recipient", "other"]
         boards_cfg = [
-            {"board": "board-trans-bf", "tenant": "t-trans-bf", "h1_recipients": ["recipient"], "activity_tools": True},
+            {"board": "board-trans-bf", "tenant": "t-trans-bf", "activity_tools": True},
         ]
         self._write_profile_config(
             "default",
@@ -3332,7 +3320,6 @@ class HostLocalReceiptTests(unittest.TestCase):
             board=board,
             tenant=tenant,
             base_orch="orch",
-            h1_recipients=["recipient"],
         )
         self._create_board(board)
         self._insert_running_card(
@@ -3386,7 +3373,7 @@ class HostLocalReceiptTests(unittest.TestCase):
         reg_recip.driver._engine._clock = clock.now
         reg_recip.delivery._clock = clock.now
 
-        # Observe assignee's actual resolved principal grants (no GRANT_REMINDER_SCAN).
+        # Observe assignee's actual resolved principal (no plugin grants).
         with self._enter_profile("assignee"):
             scope_assignee = hp.PluginScope.capture_at_register(ctx_assignee)
             pol_assignee = hp.load_policy(scope_assignee, at_register=False, check_session=True)
@@ -3399,7 +3386,8 @@ class HostLocalReceiptTests(unittest.TestCase):
                 run_id=1,
             )
             self.assertTrue(pres.ok and pres.principal is not None, pres)
-            assignee_grants = sorted(pres.principal.grants)
+            self.assertFalse(hasattr(pres.principal, "grants"))
+            self.assertEqual(pres.principal.principal_id, "assignee")
 
             # Actual registered handoff creation by assignee (NO manual settlement, NO extra grants).
             hoff_res = json.loads(
@@ -3471,7 +3459,6 @@ class HostLocalReceiptTests(unittest.TestCase):
         assignee_reqs = stub.requests_for_profile("assignee")
 
         obs = (
-            f"assignee_grants={assignee_grants!r} "
             f"handoff_notification={hoff_res['notification']!r} "
             f"history_empty_before={history_empty_before} "
             f"attempts_before({len(attempts_before)})={before_tuples!r} "
@@ -3484,7 +3471,6 @@ class HostLocalReceiptTests(unittest.TestCase):
         )
 
         # Non-discriminating setup/authority checks.
-        self.assertNotIn(ho.GRANT_REMINDER_SCAN, assignee_grants, obs)
         self.assertTrue(h1_scan["ok"] and h1_scan["scanned"], obs)
 
         # Discriminating behavioral assertions (required unacked reminder flow at >=900s).
@@ -3519,7 +3505,6 @@ class HostLocalReceiptTests(unittest.TestCase):
                 board=board,
                 tenant=tenant,
                 base_orch="orch",
-                h1_recipients=["recipient"],
             )
             self._create_board(board)
             self._insert_running_card(
@@ -3548,13 +3533,12 @@ class HostLocalReceiptTests(unittest.TestCase):
                 with hs.open_board_store(board, open_ledger=False, open_activity=True, open_receiver=False) as bs:
                     assert bs.activity_store is not None
                     bs.activity_store.sync_task_state(
-                        board, tenant, task_id, 1, "assignee", "running", "manual:assignee", None, ("recipient",)
+                        board, tenant, task_id, 1, "assignee", "running", "manual:assignee", None
                     )
                     svc = ho.OfflineHandoffService(bs.activity_store, clock)
                     send_ctx = ho.PrincipalContext(
                         principal_id="assignee",
                         scope=ho.Scope(board, tenant, task_id, 1),
-                        grants=frozenset({ho.GRANT_HANDOFF_SEND}),
                     )
                     h_res = svc.create_handoff(
                         send_ctx,
@@ -3575,7 +3559,6 @@ class HostLocalReceiptTests(unittest.TestCase):
                     scan_ctx = ho.PrincipalContext(
                         principal_id="assignee",
                         scope=ho.Scope(board, tenant, task_id, 1),
-                        grants=frozenset({ho.GRANT_REMINDER_SCAN}),
                     )
                     rec = svc.record_attempt_result(
                         scan_ctx,
@@ -3597,7 +3580,6 @@ class HostLocalReceiptTests(unittest.TestCase):
                     prog_ctx = ho.PrincipalContext(
                         principal_id="assignee",
                         scope=ho.Scope(board, tenant, task_id, 1),
-                        grants=frozenset({ho.GRANT_PROGRESS_WRITE}),
                     )
                     self.assertTrue(svc.record_progress(prog_ctx, evidence="pos-alive-800").advanced)
                 clock.advance(250)  # 950s >= 900s
@@ -3640,7 +3622,6 @@ class HostLocalReceiptTests(unittest.TestCase):
                 board=board,
                 tenant=tenant,
                 base_orch="orch",
-                h1_recipients=["recipient"],
             )
             self._create_board(board)
             self._insert_running_card(
@@ -3786,7 +3767,7 @@ class HostLocalReceiptTests(unittest.TestCase):
         with self.subTest(fence="genuine_in_flight"):
             _clear_host_caches()
             board, tenant, task_id = "board-rhnd-f1", "t-rhnd-f1", "t_57000011"
-            self._setup_standard_profiles(board=board, tenant=tenant, base_orch="orch", h1_recipients=["recipient"])
+            self._setup_standard_profiles(board=board, tenant=tenant, base_orch="orch")
             self._create_board(board)
             self._insert_running_card(board, task_id=task_id, assignee="assignee", tenant=tenant, run_id=1, started_at=BASE_TS)
 
@@ -3797,11 +3778,11 @@ class HostLocalReceiptTests(unittest.TestCase):
                 with hs.open_board_store(board, open_ledger=False, open_activity=True, open_receiver=False) as bs:
                     assert bs.activity_store is not None
                     bs.activity_store.sync_task_state(
-                        board, tenant, task_id, 1, "assignee", "running", "manual:assignee", None, ("recipient",)
+                        board, tenant, task_id, 1, "assignee", "running", "manual:assignee", None
                     )
                     svc = ho.OfflineHandoffService(bs.activity_store, clock)
-                    send_ctx = ho.PrincipalContext("assignee", ho.Scope(board, tenant, task_id, 1), frozenset({ho.GRANT_HANDOFF_SEND}))
-                    scan_ctx = ho.PrincipalContext("assignee", ho.Scope(board, tenant, task_id, 1), frozenset({ho.GRANT_REMINDER_SCAN}))
+                    send_ctx = ho.PrincipalContext("assignee", ho.Scope(board, tenant, task_id, 1))
+                    scan_ctx = ho.PrincipalContext("assignee", ho.Scope(board, tenant, task_id, 1))
                     h_res = svc.create_handoff(
                         send_ctx,
                         ho.HandoffPayload("req-f1", "recipient", "decision", "s", "c", "r", "ack"),
@@ -3842,7 +3823,7 @@ class HostLocalReceiptTests(unittest.TestCase):
         with self.subTest(fence="unknown_fence"):
             _clear_host_caches()
             board, tenant, task_id = "board-rhnd-f2", "t-rhnd-f2", "t_57000012"
-            self._setup_standard_profiles(board=board, tenant=tenant, base_orch="orch", h1_recipients=["recipient"])
+            self._setup_standard_profiles(board=board, tenant=tenant, base_orch="orch")
             self._create_board(board)
             self._insert_running_card(board, task_id=task_id, assignee="assignee", tenant=tenant, run_id=1, started_at=BASE_TS)
 
@@ -3853,11 +3834,11 @@ class HostLocalReceiptTests(unittest.TestCase):
                 with hs.open_board_store(board, open_ledger=False, open_activity=True, open_receiver=False) as bs:
                     assert bs.activity_store is not None
                     bs.activity_store.sync_task_state(
-                        board, tenant, task_id, 1, "assignee", "running", "manual:assignee", None, ("recipient",)
+                        board, tenant, task_id, 1, "assignee", "running", "manual:assignee", None
                     )
                     svc = ho.OfflineHandoffService(bs.activity_store, clock)
-                    send_ctx = ho.PrincipalContext("assignee", ho.Scope(board, tenant, task_id, 1), frozenset({ho.GRANT_HANDOFF_SEND}))
-                    scan_ctx = ho.PrincipalContext("assignee", ho.Scope(board, tenant, task_id, 1), frozenset({ho.GRANT_REMINDER_SCAN}))
+                    send_ctx = ho.PrincipalContext("assignee", ho.Scope(board, tenant, task_id, 1))
+                    scan_ctx = ho.PrincipalContext("assignee", ho.Scope(board, tenant, task_id, 1))
                     h_res = svc.create_handoff(
                         send_ctx,
                         ho.HandoffPayload("req-f2", "recipient", "decision", "s", "c", "r", "ack"),
@@ -3876,16 +3857,22 @@ class HostLocalReceiptTests(unittest.TestCase):
                 finally:
                     eng.shutdown(blocking=True)
 
+                with hs.open_board_store(board, open_ledger=False, open_activity=True, open_receiver=False) as bs:
+                    assert bs.activity_store is not None
+                    attempts_after = bs.activity_store.list_attempts(hid)
+
                 h1_scan = r_scan["boards"][board]["h1_scan"]
                 self.assertEqual(len(attempts_before), 1)
                 self.assertEqual(attempts_before[0].status, "unknown")
+                self.assertEqual(len(attempts_after), 1)
                 self.assertEqual(dispatched, [], "Prior unknown attempt must never dispatch a new send")
-                self.assertEqual(len(h1_scan["admitted"]), 1)
-                adm = h1_scan["admitted"][0]
-                self.assertEqual(adm["delivery_status"], "unresolved_unknown")
-                self.assertEqual(adm["attempt_outcome"], "unknown")
-                self.assertEqual(adm["attempt_detail"], "prior_attempt_unknown")
-                self.assertFalse(adm["delivered"])
+                self.assertEqual(h1_scan["admitted"], [])
+                dec = h1_scan["decisions"][hid]
+                self.assertFalse(dec["admitted"])
+                self.assertEqual(dec["reason"], "unresolved_unknown")
+                self.assertEqual(dec["delivery_status"], "unresolved_unknown")
+                self.assertEqual(dec["attempt_outcome"], "unknown")
+                self.assertFalse(dec["delivered"])
             finally:
                 hplugins.clear_published_gateway_message_host(marker)
 
@@ -3893,7 +3880,7 @@ class HostLocalReceiptTests(unittest.TestCase):
         with self.subTest(fence="cooldown_and_attempt_cap"):
             _clear_host_caches()
             board, tenant, task_id = "board-rhnd-f3", "t-rhnd-f3", "t_57000013"
-            self._setup_standard_profiles(board=board, tenant=tenant, base_orch="orch", h1_recipients=["recipient"])
+            self._setup_standard_profiles(board=board, tenant=tenant, base_orch="orch")
             self._create_board(board)
             self._insert_running_card(board, task_id=task_id, assignee="assignee", tenant=tenant, run_id=1, started_at=BASE_TS)
 
@@ -3904,11 +3891,11 @@ class HostLocalReceiptTests(unittest.TestCase):
                 with hs.open_board_store(board, open_ledger=False, open_activity=True, open_receiver=False) as bs:
                     assert bs.activity_store is not None
                     bs.activity_store.sync_task_state(
-                        board, tenant, task_id, 1, "assignee", "running", "manual:assignee", None, ("recipient",)
+                        board, tenant, task_id, 1, "assignee", "running", "manual:assignee", None
                     )
                     svc = ho.OfflineHandoffService(bs.activity_store, clock)
-                    send_ctx = ho.PrincipalContext("assignee", ho.Scope(board, tenant, task_id, 1), frozenset({ho.GRANT_HANDOFF_SEND}))
-                    scan_ctx = ho.PrincipalContext("assignee", ho.Scope(board, tenant, task_id, 1), frozenset({ho.GRANT_REMINDER_SCAN}))
+                    send_ctx = ho.PrincipalContext("assignee", ho.Scope(board, tenant, task_id, 1))
+                    scan_ctx = ho.PrincipalContext("assignee", ho.Scope(board, tenant, task_id, 1))
                     h_res = svc.create_handoff(
                         send_ctx,
                         ho.HandoffPayload("req-f3", "recipient", "decision", "s", "c", "r", "ack"),
@@ -3988,7 +3975,6 @@ class HostLocalReceiptTests(unittest.TestCase):
             board=board,
             tenant=tenant,
             base_orch="orch",
-            h1_recipients=["recipient"],
         )
         self._create_board(board)
         self._insert_running_card(
@@ -4057,7 +4043,8 @@ class HostLocalReceiptTests(unittest.TestCase):
                 run_id=1,
             )
             self.assertTrue(pres.ok and pres.principal is not None, pres)
-            assignee_grants = sorted(pres.principal.grants)
+            self.assertFalse(hasattr(pres.principal, "grants"))
+            self.assertEqual(pres.principal.principal_id, "assignee")
             hoff_res = json.loads(assignee_tools["kanban_handoff"](handoff_args))
 
         self.assertTrue(hoff_res["ok"], hoff_res)
@@ -4120,7 +4107,6 @@ class HostLocalReceiptTests(unittest.TestCase):
         assignee_reqs = stub.requests_for_profile("assignee")
 
         obs = (
-            f"assignee_grants={assignee_grants!r} "
             f"hoff_notif={hoff_res['notification']!r} "
             f"replay_res={replay_res!r} "
             f"attempts_initial={attempts_initial!r} "
@@ -4136,7 +4122,6 @@ class HostLocalReceiptTests(unittest.TestCase):
         )
 
         # Authority & non-discriminating checks.
-        self.assertNotIn(ho.GRANT_REMINDER_SCAN, assignee_grants, obs)
         self.assertFalse(hoff_res["ack"]["acked"], obs)
         self.assertTrue(hoff_res["persistence"]["persisted"] and not hoff_res["persistence"]["replayed"], obs)
 
@@ -4226,7 +4211,6 @@ class HostLocalReceiptTests(unittest.TestCase):
             board=board,
             tenant=tenant,
             base_orch="orch",
-            h1_recipients=["recipient"],
         )
         self._create_board(board)
         self._insert_running_card(
@@ -4300,7 +4284,6 @@ class HostLocalReceiptTests(unittest.TestCase):
             scan_ctx = ho.PrincipalContext(
                 principal_id="assignee",
                 scope=ho.Scope(board, tenant, task_id, 1),
-                grants=frozenset({ho.GRANT_REMINDER_SCAN}),
             )
             clock.advance(20)
             late_rec = svc.record_attempt_result(
@@ -4365,6 +4348,388 @@ class HostLocalReceiptTests(unittest.TestCase):
         self.assertEqual(h1_scan["decisions"][hid]["reason"], "acked", obs)
         self.assertEqual(stub.requests_for_profile("recipient"), [], obs)
         self.assertEqual(gw.dispatched_events, [], obs)
+
+    def test_w7_below_cap_attempt2_accepted_crash_recovery_no_ack_and_ack_race_and_recipient_validation(
+        self,
+    ) -> None:
+        """W7 host verification: (a) real registered reminder #1 (attempt #2, below cap) accepted receipt crash before settlement with no ACK counts once, never resends #2, and permits distinct #3 at due time; (b) ACK-before-recovery race reconciles #2 to delivered_unacked, retains ACK, and stays silent; (c) invalid/reserved recipients rejected with unchanged activity.db while valid unlisted recipients succeed."""
+        pkg = _load_package()
+        ho = _import_mod("handoff")
+        hs = _import_mod("host_store")
+        drv_mod = _import_mod("host_driver")
+        orig_wire = drv_mod.wire_host_driver
+
+        # (a) Below-cap attempt #2 accepted live receipt -> crash before settlement -> no ACK -> recovery reconciles #2, no resend, distinct #3 at due time.
+        for scenario in ("no_ack_below_cap", "ack_before_recovery_race"):
+            with self.subTest(host_below_cap=scenario):
+                _clear_host_caches()
+                board = f"board-w7-{'na' if scenario == 'no_ack_below_cap' else 'ar'}"
+                tenant = f"t-w7-{'na' if scenario == 'no_ack_below_cap' else 'ar'}"
+                task_id = "t_77000101" if scenario == "no_ack_below_cap" else "t_77000102"
+                served = self._setup_standard_profiles(
+                    board=board,
+                    tenant=tenant,
+                    base_orch="orch",
+                )
+                self._create_board(board)
+                self._insert_running_card(
+                    board,
+                    task_id=task_id,
+                    assignee="assignee",
+                    tenant=tenant,
+                    run_id=1,
+                    started_at=BASE_TS,
+                )
+
+                stub = _LoopbackOpenAIStub()
+                gw = _RealHostGatewayHarness(
+                    hermes_home=self._hermes_home,
+                    served_profiles=served,
+                    stub=stub,
+                )
+                gw.publish()
+                reg_assignee = None
+                reg_recip1 = None
+                reg_recip2 = None
+                try:
+                    t_create = BASE_TS + 100
+                    clock = ho.SyntheticClock(t_create)
+
+                    ctx_assignee, _ = self._make_real_ctx("assignee")
+                    assignee_tools: dict[str, object] = {}
+                    a_regs: list[object] = []
+                    with self._enter_profile("assignee"):
+                        with (
+                            patch.object(
+                                ctx_assignee,
+                                "register_tool",
+                                side_effect=lambda **kw: assignee_tools.__setitem__(
+                                    str(kw["name"]), kw["handler"]
+                                ),
+                            ),
+                            patch.object(
+                                drv_mod,
+                                "wire_host_driver",
+                                side_effect=lambda c: (a_regs.append(orig_wire(c)), a_regs[-1])[1],
+                            ),
+                        ):
+                            pkg.register(ctx_assignee)
+                    reg_assignee = a_regs[0]
+                    reg_assignee.driver._engine._clock = clock.now
+                    reg_assignee.delivery._clock = clock.now
+
+                    ctx_recip1, _ = self._make_real_ctx("recipient")
+                    recip_tools1: dict[str, object] = {}
+                    r_regs1: list[object] = []
+                    with self._enter_profile("recipient"):
+                        with (
+                            patch.object(
+                                ctx_recip1,
+                                "register_tool",
+                                side_effect=lambda **kw: recip_tools1.__setitem__(
+                                    str(kw["name"]), kw["handler"]
+                                ),
+                            ),
+                            patch.object(
+                                drv_mod,
+                                "wire_host_driver",
+                                side_effect=lambda c: (r_regs1.append(orig_wire(c)), r_regs1[-1])[1],
+                            ),
+                        ):
+                            pkg.register(ctx_recip1)
+                    reg_recip1 = r_regs1[0]
+                    reg_recip1.driver._engine._clock = clock.now
+                    reg_recip1.delivery._clock = clock.now
+
+                    with self._enter_profile("assignee"):
+                        hoff_res = json.loads(
+                            assignee_tools["kanban_handoff"](
+                                {
+                                    "board": board,
+                                    "task_id": task_id,
+                                    "run_id": 1,
+                                    "request_id": f"req-w7-host-{scenario}",
+                                    "recipient": "recipient",
+                                    "report": "decision",
+                                    "summary": f"host below-cap crash {scenario}",
+                                    "completed": "step 1",
+                                    "remaining": "step 2",
+                                    "next_action": "ack",
+                                }
+                            )
+                        )
+                    self.assertTrue(hoff_res["ok"], hoff_res)
+                    hid = str(hoff_res["persistence"]["handoff_id"])
+                    att1_id = hoff_res["notification"]["attempt_id"]
+                    self.assertIsInstance(att1_id, int)
+
+                    # Keep stale-card quiet window < 900s, then advance to exact 900s due time for attempt #2.
+                    clock.advance(700)
+                    with self._enter_profile("assignee"):
+                        prog_res = json.loads(
+                            assignee_tools["kanban_progress"](
+                                {
+                                    "board": board,
+                                    "task_id": task_id,
+                                    "run_id": 1,
+                                    "evidence": f"alive-700-{scenario}",
+                                }
+                            )
+                        )
+                    self.assertTrue(prog_res["ok"], prog_res)
+                    clock.advance(200)  # +900s since t_create
+
+                    # Deliver attempt #2 with real local receipt, then crash BEFORE record_attempt_result settles sender_retry_attempts.
+                    with (
+                        self._enter_profile("recipient"),
+                        patch.object(
+                            ho.OfflineHandoffService,
+                            "record_attempt_result",
+                            side_effect=RuntimeError("simulated host crash before settlement"),
+                        ),
+                    ):
+                        reg_recip1.driver._engine.run_boards()
+
+                    with hs.open_board_store(
+                        board, open_ledger=False, open_activity=True, open_receiver=False
+                    ) as bs:
+                        assert bs.activity_store is not None
+                        atts_crashed = bs.activity_store.list_attempts(hid)
+
+                    self.assertEqual(len(stub.requests_for_profile("recipient")), 1)
+                    self.assertEqual(len(atts_crashed), 2)
+                    att2_id = atts_crashed[1].attempt_id
+                    self.assertEqual(atts_crashed[0].attempt_id, att1_id)
+                    self.assertEqual([a.status for a in atts_crashed], ["failed", "in_flight"])
+
+                    # Unload first recipient instance (simulate process restart).
+                    reg_recip1.unload()
+                    reg_recip1 = None
+
+                    # Register fresh recipient instance after restart.
+                    ctx_recip2, _ = self._make_real_ctx("recipient")
+                    recip_tools2: dict[str, object] = {}
+                    r_regs2: list[object] = []
+                    with self._enter_profile("recipient"):
+                        with (
+                            patch.object(
+                                ctx_recip2,
+                                "register_tool",
+                                side_effect=lambda **kw: recip_tools2.__setitem__(
+                                    str(kw["name"]), kw["handler"]
+                                ),
+                            ),
+                            patch.object(
+                                drv_mod,
+                                "wire_host_driver",
+                                side_effect=lambda c: (r_regs2.append(orig_wire(c)), r_regs2[-1])[1],
+                            ),
+                        ):
+                            pkg.register(ctx_recip2)
+                    reg_recip2 = r_regs2[0]
+                    reg_recip2.driver._engine._clock = clock.now
+                    reg_recip2.delivery._clock = clock.now
+
+                    if scenario == "ack_before_recovery_race":
+                        clock.advance(50)
+                        with self._enter_profile("recipient"):
+                            ack_res = json.loads(
+                                recip_tools2["kanban_ack"](
+                                    {
+                                        "board": board,
+                                        "task_id": task_id,
+                                        "run_id": 1,
+                                        "handoff_id": hid,
+                                    }
+                                )
+                            )
+                        self.assertTrue(ack_res["ok"] and ack_res["ack"]["acked"], ack_res)
+
+                        clock.advance(ho.REMINDER_COOLDOWN_SECONDS)
+                        with self._enter_profile("recipient"):
+                            r_rec = reg_recip2.driver._engine.run_boards()
+
+                        with hs.open_board_store(
+                            board, open_ledger=False, open_activity=True, open_receiver=False
+                        ) as bs:
+                            assert bs.activity_store is not None
+                            atts_after = bs.activity_store.list_attempts(hid)
+
+                        h1_scan = r_rec["boards"][board]["h1_scan"]
+                        self.assertTrue(h1_scan["ok"] and h1_scan["scanned"], h1_scan)
+                        self.assertEqual(h1_scan["admitted"], [])
+                        self.assertEqual(h1_scan["decisions"][hid]["reason"], "acked")
+                        self.assertEqual(len(atts_after), 2)
+                        self.assertEqual([a.attempt_id for a in atts_after], [att1_id, att2_id])
+                        self.assertEqual(
+                            [a.status for a in atts_after],
+                            ["failed", "delivered_unacked"],
+                        )
+                        self.assertEqual(len(stub.requests_for_profile("recipient")), 1)
+                    else:
+                        # No ACK: at +899s after attempt #2, recovery reconciles #2 to delivered_unacked, cooldown blocks resend.
+                        clock.advance(ho.REMINDER_COOLDOWN_SECONDS - 1)
+                        with self._enter_profile("recipient"):
+                            r_899 = reg_recip2.driver._engine.run_boards()
+
+                        with hs.open_board_store(
+                            board, open_ledger=False, open_activity=True, open_receiver=False
+                        ) as bs:
+                            assert bs.activity_store is not None
+                            atts_899 = bs.activity_store.list_attempts(hid)
+
+                        h1_899 = r_899["boards"][board]["h1_scan"]
+                        self.assertTrue(h1_899["ok"] and h1_899["scanned"], h1_899)
+                        self.assertEqual(h1_899["admitted"], [])
+                        self.assertEqual(h1_899["decisions"][hid]["reason"], "cooldown")
+                        self.assertEqual(len(atts_899), 2)
+                        self.assertEqual([a.attempt_id for a in atts_899], [att1_id, att2_id])
+                        self.assertEqual(
+                            [a.status for a in atts_899],
+                            ["failed", "delivered_unacked"],
+                        )
+                        self.assertEqual(len(stub.requests_for_profile("recipient")), 1)
+
+                        # At exact +900s (due time without ACK): distinct reminder #2 (attempt #3) IS delivered once.
+                        clock.advance(1)
+                        with self._enter_profile("recipient"):
+                            r_900 = reg_recip2.driver._engine.run_boards()
+
+                        with hs.open_board_store(
+                            board, open_ledger=False, open_activity=True, open_receiver=False
+                        ) as bs:
+                            assert bs.activity_store is not None
+                            atts_900 = bs.activity_store.list_attempts(hid)
+
+                        h1_900 = r_900["boards"][board]["h1_scan"]
+                        self.assertTrue(h1_900["ok"] and h1_900["scanned"], h1_900)
+                        self.assertEqual(len(h1_900["admitted"]), 1)
+                        self.assertEqual(h1_900["decisions"][hid]["reason"], "reminder_admitted")
+                        self.assertEqual(len(atts_900), 3)
+                        self.assertNotEqual(atts_900[2].attempt_id, att2_id)
+                        self.assertEqual(
+                            [a.status for a in atts_900],
+                            ["failed", "delivered_unacked", "delivered_unacked"],
+                        )
+                        self.assertEqual(len(stub.requests_for_profile("recipient")), 2)
+                finally:
+                    if reg_recip2 is not None:
+                        reg_recip2.unload()
+                    if reg_recip1 is not None:
+                        reg_recip1.unload()
+                    if reg_assignee is not None:
+                        reg_assignee.unload()
+                    gw.close()
+                    stub.close()
+
+        # (c) Host registered kanban_handoff named recipient syntax/reserved validation vs valid unlisted.
+        with self.subTest(host_recipient_validation=True):
+            _clear_host_caches()
+            board = "board-w7-rv"
+            tenant = "t-w7-rv"
+            task_id = "t_77000103"
+            served = self._setup_standard_profiles(
+                board=board,
+                tenant=tenant,
+                base_orch="orch",
+            )
+            board_dir = self._create_board(board)
+            self._insert_running_card(
+                board,
+                task_id=task_id,
+                assignee="assignee",
+                tenant=tenant,
+                run_id=1,
+                started_at=BASE_TS,
+            )
+            stub = _LoopbackOpenAIStub()
+            gw = _RealHostGatewayHarness(
+                hermes_home=self._hermes_home,
+                served_profiles=served,
+                stub=stub,
+            )
+            gw.publish()
+            reg_assignee = None
+            try:
+                clock = ho.SyntheticClock(BASE_TS + 100)
+                ctx_assignee, _ = self._make_real_ctx("assignee")
+                assignee_tools: dict[str, object] = {}
+                a_regs: list[object] = []
+                with self._enter_profile("assignee"):
+                    with (
+                        patch.object(
+                            ctx_assignee,
+                            "register_tool",
+                            side_effect=lambda **kw: assignee_tools.__setitem__(
+                                str(kw["name"]), kw["handler"]
+                            ),
+                        ),
+                        patch.object(
+                            drv_mod,
+                            "wire_host_driver",
+                            side_effect=lambda c: (a_regs.append(orig_wire(c)), a_regs[-1])[1],
+                        ),
+                    ):
+                        pkg.register(ctx_assignee)
+                reg_assignee = a_regs[0]
+                reg_assignee.driver._engine._clock = clock.now
+                reg_assignee.delivery._clock = clock.now
+
+                for idx, bad_recip in enumerate(
+                    ("custom", "Custom", "self", "persona-bot", "Recip-Upper", "foo/bar", "a:b", "a" * 65)
+                ):
+                    with self._enter_profile("assignee"):
+                        res_bad = json.loads(
+                            assignee_tools["kanban_handoff"](
+                                {
+                                    "board": board,
+                                    "task_id": task_id,
+                                    "run_id": 1,
+                                    "request_id": f"req-w7-hrv-bad-{idx}",
+                                    "recipient": bad_recip,
+                                    "report": "decision",
+                                    "summary": "bad host recipient",
+                                    "completed": "a",
+                                    "remaining": "b",
+                                    "next_action": "ack",
+                                }
+                            )
+                        )
+                    self.assertIs(res_bad["ok"], False, (bad_recip, res_bad))
+                    self.assertEqual(res_bad["code"], "validation_error", (bad_recip, res_bad))
+
+                # Invalid/reserved host recipients must leave activity.db completely unchanged (not even created).
+                act_db_path = board_dir / "hermes-kanban-manual" / "activity.db"
+                self.assertFalse(
+                    act_db_path.exists(),
+                    f"Rejected invalid/reserved recipients must not create or mutate {act_db_path}",
+                )
+
+                # Valid unlisted named recipient and 'default' succeed without allowlist.
+                for valid_recip in ("unlisted_peer", "default"):
+                    with self._enter_profile("assignee"):
+                        res_ok = json.loads(
+                            assignee_tools["kanban_handoff"](
+                                {
+                                    "board": board,
+                                    "task_id": task_id,
+                                    "run_id": 1,
+                                    "request_id": f"req-w7-hrv-ok-{valid_recip}",
+                                    "recipient": valid_recip,
+                                    "report": "decision",
+                                    "summary": f"valid unlisted {valid_recip}",
+                                    "completed": "a",
+                                    "remaining": "b",
+                                    "next_action": "ack",
+                                }
+                            )
+                        )
+                    self.assertIs(res_ok["ok"], True, (valid_recip, res_ok))
+            finally:
+                if reg_assignee is not None:
+                    reg_assignee.unload()
+                gw.close()
+                stub.close()
 
 
 if __name__ == "__main__":

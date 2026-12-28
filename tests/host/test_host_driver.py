@@ -377,7 +377,7 @@ class HostDriverTests(unittest.TestCase):
     def _make_policy(
         self,
         owner: str,
-        boards: list[tuple[str, str | None, tuple[str, ...]]],
+        boards: list[tuple[str, str | None]],
     ):
         hp = _import_mod("host_policy")
         return hp.HostPolicy(
@@ -387,10 +387,9 @@ class HostDriverTests(unittest.TestCase):
                 hp.BoardPolicy(
                     board=b,
                     tenant=t,
-                    h1_recipients=tuple(recips),
                     activity_tools=True if t is not None else False,
                 )
-                for b, t, recips in boards
+                for b, t in boards
             ),
             self_delivery=hp.SelfDeliveryConfig(
                 origin={"platform": "syn", "chat_id": f"chat-{owner}"},
@@ -432,7 +431,7 @@ class HostDriverTests(unittest.TestCase):
         bdir = self._create_board("board-alpha")
 
         ctx, scope = self._capture_scope("syn-orch", served)
-        policy = self._make_policy("syn-orch", [("board-alpha", "t-alpha", ())])
+        policy = self._make_policy("syn-orch", [("board-alpha", "t-alpha")])
 
         policy_loader_calls = 0
         resolver_calls = 0
@@ -504,7 +503,7 @@ class HostDriverTests(unittest.TestCase):
         bdir = self._create_board("board-alpha")
 
         _, scope = self._capture_scope("syn-other", served)
-        policy = self._make_policy("syn-other", [("board-alpha", "t-alpha", ())])
+        policy = self._make_policy("syn-other", [("board-alpha", "t-alpha")])
 
         lock_calls = 0
 
@@ -544,33 +543,110 @@ class HostDriverTests(unittest.TestCase):
     # ── Detector 3 ──────────────────────────────────────────────────────────
 
     def test_two_instances_one_process_single_holder(self) -> None:
-        """Detector 3: two instances in one process -> one holder, other gets runner_contended and never reaches acquire_scanner."""
+        """Detector 3: two same-owner instances in one process -> holder dispatches due H1 once, other gets runner_contended, opens activity-only unheld H1 without acquire_scanner or second dispatch."""
         hd = _import_mod("host_driver")
         hp = _import_mod("host_policy")
         hs = _import_mod("host_store")
+        ho = _import_mod("handoff")
+        wd = _import_mod("watchdog")
+        el = _import_mod("episode_ledger")
 
-        served = ["default", "syn-orch"]
+        served = ["default", "syn-orch", "syn-assignee"]
         self._create_profile("default", orchestrator_profile="syn-orch")
-        self._create_profile("syn-orch")
+        self._create_profile("syn-orch", dispatch_profiles=["syn-assignee"])
+        self._create_profile("syn-assignee")
         self._write_gateway_state(served)
         bdir = self._create_board("board-alpha")
+        self._insert_running_card(
+            "board-alpha",
+            task_id="t_a3000001",
+            assignee="syn-assignee",
+            tenant="t-alpha",
+            run_id=1,
+            started_at=BASE_TS,
+        )
+        with hs.open_board_store(
+            "board-alpha",
+            open_ledger=False,
+            open_activity=True,
+            open_receiver=False,
+        ) as bs_seed:
+            assert bs_seed.activity_store is not None
+            bs_seed.activity_store.sync_task_state(
+                "board-alpha",
+                "t-alpha",
+                "t_a3000001",
+                1,
+                "syn-assignee",
+                "running",
+                "manual:syn-assignee",
+                None,
+            )
+            seed_clock = ho.SyntheticClock(BASE_TS + 100)
+            seed_svc = ho.OfflineHandoffService(bs_seed.activity_store, seed_clock)
+            assignee_ctx = ho.PrincipalContext(
+                principal_id="syn-assignee",
+                scope=ho.Scope("board-alpha", "t-alpha", "t_a3000001", 1),
+                persona_id=None,
+            )
+            seeded_h1 = seed_svc._create_handoff_immediate_route_unavailable(
+                assignee_ctx,
+                {
+                    "request_id": "req-det3-due-h1",
+                    "recipient_id": "syn-orch",
+                    "report_kind": "decision",
+                    "summary": "due handoff for same-owner holder contention check",
+                    "completed": "step 1",
+                    "remaining": "step 2",
+                    "next_action": "ack",
+                },
+            )
+            # Keep card healthy within stale threshold at BASE_TS + 1200 so only H1 reminder is due.
+            seed_clock.advance(1000)
+            seed_svc.record_progress(assignee_ctx, evidence="det3 recent progress")
+        hid = seeded_h1.handoff_id
 
         _, scope1 = self._capture_scope("syn-orch", served)
         _, scope2 = self._capture_scope("syn-orch", served)
-        policy = self._make_policy("syn-orch", [("board-alpha", "t-alpha", ())])
+        policy = self._make_policy("syn-orch", [("board-alpha", "t-alpha")])
 
-        store_opens_2 = 0
+        store_open_calls_2: list[tuple[tuple[object, ...], dict[str, object]]] = []
+        opened_store_shapes_2: list[tuple[bool, bool, bool, bool]] = []
+        dispatched_1: list[object] = []
+        dispatched_2: list[object] = []
 
         def _spy_open_store_2(*args, **kwargs):
-            nonlocal store_opens_2
-            store_opens_2 += 1
-            return hs.open_board_store(*args, **kwargs)
+            store_open_calls_2.append((args, dict(kwargs)))
+            bs = hs.open_board_store(*args, **kwargs)
+            try:
+                opened_store_shapes_2.append(
+                    (
+                        bs.ledger_conn is not None,
+                        bs.ledger is not None,
+                        bs.activity_store is not None,
+                        bs.receiver_conn is not None,
+                    )
+                )
+            except BaseException:
+                bs.close()
+                raise
+            return bs
 
         eng1 = hd.HostDriverEngine(
             scope=scope1,
             policy=policy,
             orchestrator_resolver=hp.build_root_orchestrator_resolver(),
             clock=lambda: BASE_TS + 1200,
+            route_resolver=self._ok_route_resolver,
+            delivery_sink=lambda req: (
+                dispatched_1.append(req),
+                wd.DeliveryOutcome(
+                    status="accepted",
+                    receipt_id=f"rcpt-1-{len(dispatched_1)}",
+                    send_nonce=req.send_nonce,
+                    live_receipt=True,
+                ),
+            )[1],
         )
         eng2 = hd.HostDriverEngine(
             scope=scope2,
@@ -578,16 +654,39 @@ class HostDriverTests(unittest.TestCase):
             orchestrator_resolver=hp.build_root_orchestrator_resolver(),
             clock=lambda: BASE_TS + 1200,
             open_board_store=_spy_open_store_2,
+            route_resolver=self._ok_route_resolver,
+            delivery_sink=lambda req: (
+                dispatched_2.append(req),
+                wd.DeliveryOutcome(
+                    status="accepted",
+                    receipt_id="rcpt-unexpected-2",
+                    send_nonce=req.send_nonce,
+                    live_receipt=True,
+                ),
+            )[1],
         )
         self.addCleanup(eng1.shutdown)
         self.addCleanup(eng2.shutdown)
 
         with self._enter_profile("syn-orch"):
             r1 = eng1.run_boards()
-            r2 = eng2.run_boards()
+            with patch.object(
+                el.EpisodeLedger,
+                "acquire_scanner",
+                wraps=el.EpisodeLedger.acquire_scanner,
+            ) as spy_acquire_2:
+                r2 = eng2.run_boards()
 
-        self.assertTrue(r1["boards"]["board-alpha"]["ok"], r1)
+        b1 = r1["boards"]["board-alpha"]
+        self.assertTrue(b1["ok"], r1)
         self.assertIn("board-alpha", eng1.held_boards)
+        self.assertEqual(len(b1["scan"]["admitted"]), 1, b1)
+        self.assertEqual(b1["scan"]["admitted"][0]["handoff_id"], hid)
+        self.assertEqual(len(dispatched_1), 1)
+        self.assertEqual(dispatched_1[0].kind, "h1_reminder")
+        self.assertEqual(dispatched_1[0].handoff_id, hid)
+        self.assertEqual(dispatched_1[0].recipient_id, "syn-orch")
+        self.assertEqual(dispatched_1[0].attempt_number, 2)
 
         # runner.json permissions asserted only as owner-only.
         runner_json = bdir / "hermes-kanban-manual" / "runner.json"
@@ -595,10 +694,44 @@ class HostDriverTests(unittest.TestCase):
         st = os.lstat(runner_json)
         self.assertEqual(st.st_mode & 0o077, 0)
 
-        # Second instance gets runner_contended and never opens store / never reaches acquire_scanner.
-        self.assertEqual(r2["boards"]["board-alpha"]["reason"], "runner_contended")
+        # Second instance gets runner_contended, stays non-holder, and opens ONLY the
+        # activity-only store for legitimate unheld H1 (no ledger/scanner lease or duplicate dispatch).
+        b2 = r2["boards"]["board-alpha"]
+        self.assertEqual(b2["reason"], "runner_contended")
+        self.assertIs(b2["held"], False)
         self.assertNotIn("board-alpha", eng2.held_boards)
-        self.assertEqual(store_opens_2, 0)
+        self.assertEqual(
+            store_open_calls_2,
+            [
+                (
+                    ("board-alpha",),
+                    {
+                        "open_ledger": False,
+                        "open_activity": True,
+                        "open_receiver": False,
+                    },
+                )
+            ],
+        )
+        self.assertEqual(opened_store_shapes_2, [(False, False, True, False)])
+        self.assertEqual(spy_acquire_2.call_count, 0)
+        self.assertTrue(b2["h1_scan"]["ok"] and b2["h1_scan"]["scanned"], b2)
+        self.assertEqual(b2["h1_scan"]["admitted"], [])
+        self.assertEqual(b2["h1_scan"]["decisions"][hid]["reason"], "cooldown")
+        self.assertEqual(dispatched_2, [])
+
+        # Durable attempt count confirms only immediate #1 (failed) + holder reminder #2 (delivered_unacked).
+        with hs.open_board_store(
+            "board-alpha",
+            open_ledger=False,
+            open_activity=True,
+            open_receiver=False,
+        ) as bs_check:
+            assert bs_check.activity_store is not None
+            atts = bs_check.activity_store.list_attempts(hid)
+        self.assertEqual(len(atts), 2, atts)
+        self.assertEqual([a.attempt_number for a in atts], [1, 2])
+        self.assertEqual([a.status for a in atts], ["failed", "delivered_unacked"])
 
     # ── Detector 4 ──────────────────────────────────────────────────────────
 
@@ -662,7 +795,7 @@ class HostDriverTests(unittest.TestCase):
 
             _, scope_a = self._capture_scope("syn-orch", served)
             _, scope_b = self._capture_scope("syn-orch", served)
-            policy = self._make_policy("syn-orch", [("board-reload", "t-reload", ())])
+            policy = self._make_policy("syn-orch", [("board-reload", "t-reload")])
 
             eng_a = hd.HostDriverEngine(
                 scope=scope_a,
@@ -762,7 +895,7 @@ class HostDriverTests(unittest.TestCase):
                 )
 
             _, scope_f = self._capture_scope("syn-orch", served)
-            policy_f = self._make_policy("syn-orch", [("board-fence", "t-fence", ())])
+            policy_f = self._make_policy("syn-orch", [("board-fence", "t-fence")])
             eng_a_f = hd.HostDriverEngine(
                 scope=scope_f,
                 policy=policy_f,
@@ -880,7 +1013,7 @@ class HostDriverTests(unittest.TestCase):
 
         _, scope_a = self._capture_scope("syn-orch", served)
         _, scope_b = self._capture_scope("syn-orch", served)
-        policy = self._make_policy("syn-orch", [("board-kill", "t-kill", ())])
+        policy = self._make_policy("syn-orch", [("board-kill", "t-kill")])
 
         eng_a = hd.HostDriverEngine(
             scope=scope_a,
@@ -990,8 +1123,8 @@ class HostDriverTests(unittest.TestCase):
 
         _, scope_x = self._capture_scope("syn-orch-x", served)
         _, scope_y = self._capture_scope("syn-orch-y", served)
-        policy_x = self._make_policy("syn-orch-x", [("board-handover", "t-ho", ())])
-        policy_y = self._make_policy("syn-orch-y", [("board-handover", "t-ho", ())])
+        policy_x = self._make_policy("syn-orch-x", [("board-handover", "t-ho")])
+        policy_y = self._make_policy("syn-orch-y", [("board-handover", "t-ho")])
 
         eng_x = hd.HostDriverEngine(
             scope=scope_x,
@@ -1105,7 +1238,7 @@ class HostDriverTests(unittest.TestCase):
                 return super().scan_once(respect_cadence=respect_cadence)
 
         _, scope = self._capture_scope("syn-orch", served)
-        policy = self._make_policy("syn-orch", [("board-h1rt", "t-h1rt", ("syn-orch",))])
+        policy = self._make_policy("syn-orch", [("board-h1rt", "t-h1rt")])
 
         eng = hd.HostDriverEngine(
             scope=scope,
@@ -1131,21 +1264,19 @@ class HostDriverTests(unittest.TestCase):
         expected_a = ho.PrincipalContext(
             principal_id="syn-assignee-a",
             scope=ho.Scope("board-h1rt", "t-h1rt", "t_ee000001", 11),
-            grants=frozenset({ho.GRANT_REMINDER_SCAN}),
             persona_id=None,
         )
         expected_b = ho.PrincipalContext(
             principal_id="syn-assignee-b",
             scope=ho.Scope("board-h1rt", "t-h1rt", "t_ee000002", 22),
-            grants=frozenset({ho.GRANT_REMINDER_SCAN}),
             persona_id=None,
         )
         p_a = by_task["t_ee000001"].resolve_principal()
         p_b = by_task["t_ee000002"].resolve_principal()
         self.assertEqual(p_a, expected_a)
         self.assertEqual(p_b, expected_b)
-        self.assertEqual(p_a.grants, frozenset({ho.GRANT_REMINDER_SCAN}))
-        self.assertEqual(p_b.grants, frozenset({ho.GRANT_REMINDER_SCAN}))
+        self.assertFalse(hasattr(p_a, "grants"))
+        self.assertFalse(hasattr(p_b, "grants"))
         self.assertNotEqual(p_a.principal_id, p_b.principal_id)
 
         # Gate-failing third card gets no runtime and records h1_scan_unauthorized.
@@ -1243,8 +1374,8 @@ class HostDriverTests(unittest.TestCase):
         policy = self._make_policy(
             "syn-dual",
             [
-                ("board-held", "t-held", ("syn-dual",)),
-                ("board-unheld", "t-unheld", ("syn-dual",)),
+                ("board-held", "t-held"),
+                ("board-unheld", "t-unheld"),
             ],
         )
 
@@ -1319,7 +1450,8 @@ class HostDriverTests(unittest.TestCase):
             started_at=BASE_TS,
         )
 
-        # Pre-register 'syn-recip' as a persona on t_11000001 in board-p1's activity.db.
+        # Pre-register 'syn-assignee' as a persona on t_11000001 in board-p1's activity.db
+        # so projecting kanban.db's owner_id='syn-assignee' collides with the registered persona.
         with hs.open_board_store("board-p1", open_ledger=False, open_activity=True, open_receiver=False) as bs:
             assert bs.activity_store is not None
             bs.activity_store.seed_task(
@@ -1327,18 +1459,18 @@ class HostDriverTests(unittest.TestCase):
                 tenant_id="t-p1",
                 task_id="t_11000001",
                 current_manual_run_id=1,
-                owner_id="syn-assignee",
+                owner_id="syn-old-owner",
                 status="running",
-                claim_token="manual:syn-assignee",
-                personas=("syn-recip",),
+                claim_token="manual:syn-old-owner",
+                personas=("syn-assignee",),
             )
 
         _, scope = self._capture_scope("syn-orch", served)
         policy = self._make_policy(
             "syn-orch",
             [
-                ("board-p1", "t-p1", ("syn-recip",)),
-                ("board-p2", "t-p2", ("syn-recip",)),
+                ("board-p1", "t-p1"),
+                ("board-p2", "t-p2"),
             ],
         )
 
@@ -1414,7 +1546,7 @@ class HostDriverTests(unittest.TestCase):
             )
 
         _, scope = self._capture_scope("syn-orch", served)
-        policy = self._make_policy("syn-orch", [("board-ll", "t-ll", ())])
+        policy = self._make_policy("syn-orch", [("board-ll", "t-ll")])
 
         eng = hd.HostDriverEngine(
             scope=scope,
@@ -1468,8 +1600,8 @@ class HostDriverTests(unittest.TestCase):
         policy = self._make_policy(
             "syn-orch",
             [
-                ("board-bad", "t-bad", ()),
-                ("board-good", "t-good", ()),
+                ("board-bad", "t-bad"),
+                ("board-good", "t-good"),
             ],
         )
 
@@ -1506,8 +1638,8 @@ class HostDriverTests(unittest.TestCase):
             policy_rt = self._make_policy(
                 "syn-orch",
                 [
-                    ("board-rt-bad", "t-rt-bad", ()),
-                    ("board-rt-good", "t-rt-good", ()),
+                    ("board-rt-bad", "t-rt-bad"),
+                    ("board-rt-good", "t-rt-good"),
                 ],
             )
             eng_rt = hd.HostDriverEngine(
@@ -1579,9 +1711,9 @@ class HostDriverTests(unittest.TestCase):
             policy_st = self._make_policy(
                 "syn-orch",
                 [
-                    ("board-st-bad", "t-st-bad", ()),
-                    ("board-st-good", "t-st-good", ()),
-                    ("board-st-drain", "t-st-drain", ()),
+                    ("board-st-bad", "t-st-bad"),
+                    ("board-st-good", "t-st-good"),
+                    ("board-st-drain", "t-st-drain"),
                 ],
             )
             eng_st = hd.HostDriverEngine(
@@ -1648,9 +1780,9 @@ class HostDriverTests(unittest.TestCase):
             policy_h1 = self._make_policy(
                 "syn-recip",
                 [
-                    ("board-h1-rt-bad", "t-h1-rt-bad", ("syn-recip",)),
-                    ("board-h1-st-bad", "t-h1-st-bad", ("syn-recip",)),
-                    ("board-h1-good", "t-h1-good", ("syn-recip",)),
+                    ("board-h1-rt-bad", "t-h1-rt-bad"),
+                    ("board-h1-st-bad", "t-h1-st-bad"),
+                    ("board-h1-good", "t-h1-good"),
                 ],
             )
             eng_h1 = hd.HostDriverEngine(
@@ -1723,8 +1855,8 @@ class HostDriverTests(unittest.TestCase):
             policy_val = self._make_policy(
                 "syn-orch",
                 [
-                    ("board-val-bad", "t-val-bad", ()),
-                    ("board-val-good", "t-val-good", ()),
+                    ("board-val-bad", "t-val-bad"),
+                    ("board-val-good", "t-val-good"),
                 ],
             )
             eng_val = hd.HostDriverEngine(
@@ -1802,13 +1934,11 @@ class HostDriverTests(unittest.TestCase):
                 "running",
                 "manual:syn-assignee",
                 None,
-                ("syn-unserved",),
             )
             svc = ho.OfflineHandoffService(bs.activity_store, clock)
             send_ctx = ho.PrincipalContext(
                 principal_id="syn-assignee",
                 scope=ho.Scope("board-base", "t-base", "t_55000001", 1),
-                grants=frozenset({ho.GRANT_HANDOFF_SEND}),
             )
             h_res = svc.create_handoff(
                 send_ctx,
@@ -1830,8 +1960,8 @@ class HostDriverTests(unittest.TestCase):
         policy = self._make_policy(
             "syn-orch",
             [
-                ("board-base", "t-base", ("syn-unserved",)),
-                ("board-ov", "t-ov", ()),
+                ("board-base", "t-base"),
+                ("board-ov", "t-ov"),
             ],
         )
 
@@ -1920,7 +2050,7 @@ class HostDriverTests(unittest.TestCase):
 
         clock = ho.SyntheticClock(BASE_TS + 100)
         _, scope = self._capture_scope("syn-orch", served)
-        policy = self._make_policy("syn-orch", [("board-proj", "t-proj", ())])
+        policy = self._make_policy("syn-orch", [("board-proj", "t-proj")])
 
         eng = hd.HostDriverEngine(
             scope=scope,
@@ -1942,7 +2072,6 @@ class HostDriverTests(unittest.TestCase):
             prog_ctx = ho.PrincipalContext(
                 principal_id="syn-assignee",
                 scope=ho.Scope("board-proj", "t-proj", "t_aa000111", 7),
-                grants=frozenset({ho.GRANT_PROGRESS_WRITE}),
             )
             svc.record_progress(prog_ctx, evidence="step-1-complete")
             snap_before = bs.activity_store.get_task_snapshot(
@@ -2057,7 +2186,7 @@ class HostDriverTests(unittest.TestCase):
         self._create_profile("syn-orch")
         self._write_gateway_state(served)
         _, scope = self._capture_scope("syn-orch", served)
-        policy = self._make_policy("syn-orch", [("board-alpha", "t-alpha", ())])
+        policy = self._make_policy("syn-orch", [("board-alpha", "t-alpha")])
         eng = hd.HostDriverEngine(
             scope=scope,
             policy=policy,
@@ -2113,7 +2242,6 @@ class HostDriverTests(unittest.TestCase):
             send_ctx = ho.PrincipalContext(
                 principal_id="syn-assignee",
                 scope=ho.Scope("board-uobs", "t-uobs", "t_77000001", 1),
-                grants=frozenset({ho.GRANT_HANDOFF_SEND}),
             )
             h_res = svc.create_handoff(
                 send_ctx,
@@ -2132,7 +2260,6 @@ class HostDriverTests(unittest.TestCase):
             scan_ctx = ho.PrincipalContext(
                 principal_id="syn-assignee",
                 scope=ho.Scope("board-uobs", "t-uobs", "t_77000001", 1),
-                grants=frozenset({ho.GRANT_REMINDER_SCAN}),
             )
             svc.record_attempt_result(
                 scan_ctx,
@@ -2156,7 +2283,7 @@ class HostDriverTests(unittest.TestCase):
             )
 
         _, scope = self._capture_scope("syn-recip", served)
-        policy = self._make_policy("syn-recip", [("board-uobs", "t-uobs", ("syn-recip",))])
+        policy = self._make_policy("syn-recip", [("board-uobs", "t-uobs")])
 
         eng = hd.HostDriverEngine(
             scope=scope,
@@ -2215,7 +2342,7 @@ class HostDriverTests(unittest.TestCase):
 
         # Test both runner path and unheld H1 recipient path.
         _, scope_runner = self._capture_scope("syn-orch", served)
-        policy_runner = self._make_policy("syn-orch", [("board-dg", "t-dg", ("syn-orch",))])
+        policy_runner = self._make_policy("syn-orch", [("board-dg", "t-dg")])
         eng_runner = hd.HostDriverEngine(
             scope=scope_runner,
             policy=policy_runner,
@@ -2227,7 +2354,7 @@ class HostDriverTests(unittest.TestCase):
         self.addCleanup(eng_runner.shutdown)
 
         _, scope_recip = self._capture_scope("syn-assignee", served)
-        policy_recip = self._make_policy("syn-assignee", [("board-dg", "t-dg", ("syn-assignee",))])
+        policy_recip = self._make_policy("syn-assignee", [("board-dg", "t-dg")])
         eng_recip = hd.HostDriverEngine(
             scope=scope_recip,
             policy=policy_recip,
@@ -2285,7 +2412,6 @@ class HostDriverTests(unittest.TestCase):
                 {
                     "board": "board-wire",
                     "tenant": "t-wire",
-                    "h1_recipients": [],
                     "activity_tools": True,
                 }
             ],
@@ -2422,7 +2548,7 @@ class HostDriverTests(unittest.TestCase):
     # ── Driver Wiring Detector 2 ────────────────────────────────────────────
 
     def test_register_without_self_delivery_registers_no_driver(self) -> None:
-        """Driver Wiring Detector 2: policy lacking self_delivery registers tools only; logs self_delivery_unconfigured if owner in h1_recipients; register errors logged and never raise."""
+        """Driver Wiring Detector 2: policy lacking self_delivery registers tools only; logs self_delivery_unconfigured for tenant boards; register errors logged and never raise."""
         pkg = _load_package()
         hd = _import_mod("host_driver")
 
@@ -2433,16 +2559,15 @@ class HostDriverTests(unittest.TestCase):
         self._create_profile("syn-orch")
         self._write_gateway_state(served)
 
-        # (a) No self_delivery, owner NOT in h1_recipients -> tools only, no handler, no on_unload.
-        with self.subTest(case="no_self_delivery_non_recipient"):
+        # (a) No self_delivery, stale-only (tenant=None, activity_tools=False) -> tools only, no handler, no on_unload.
+        with self.subTest(case="no_self_delivery_stale_only"):
             pol_worker = {
                 "version": 2,
                 "boards": [
                     {
                         "board": "board-nsd",
-                        "tenant": "t-nsd",
-                        "h1_recipients": ["syn-recip"],
-                        "activity_tools": True,
+                        "tenant": None,
+                        "activity_tools": False,
                     }
                 ],
             }
@@ -2460,15 +2585,14 @@ class HostDriverTests(unittest.TestCase):
             self.assertEqual(ctx_w.unload_callbacks, [])
             self.assertEqual(ctx_w.spawned_tasks, [])
 
-        # (b) No self_delivery, owner IS in h1_recipients -> tools only + self_delivery_unconfigured log.
-        with self.subTest(case="no_self_delivery_h1_recipient_logs"):
+        # (b) No self_delivery with non-null tenant board -> tools only + self_delivery_unconfigured log.
+        with self.subTest(case="no_self_delivery_tenant_board_logs"):
             pol_recip = {
                 "version": 2,
                 "boards": [
                     {
                         "board": "board-nsd",
                         "tenant": "t-nsd",
-                        "h1_recipients": ["syn-recip"],
                         "activity_tools": True,
                     }
                 ],
@@ -2500,7 +2624,6 @@ class HostDriverTests(unittest.TestCase):
                     {
                         "board": "board-nsd",
                         "tenant": "t-nsd",
-                        "h1_recipients": [],
                         "activity_tools": True,
                     }
                 ],
@@ -2555,7 +2678,6 @@ class HostDriverTests(unittest.TestCase):
                 {
                     "board": "board-scope",
                     "tenant": "t-scope",
-                    "h1_recipients": [],
                     "activity_tools": True,
                 }
             ],
@@ -2744,7 +2866,7 @@ class HostDriverTests(unittest.TestCase):
                 )
 
             _, scope_def = self._capture_scope("syn-orch", served)
-            policy_def = self._make_policy("syn-orch", [("board-qd-def", "t-qd-def", ())])
+            policy_def = self._make_policy("syn-orch", [("board-qd-def", "t-qd-def")])
             eng_def = hd.HostDriverEngine(
                 scope=scope_def,
                 policy=policy_def,
@@ -2796,7 +2918,7 @@ class HostDriverTests(unittest.TestCase):
             clock_imm = ho.SyntheticClock(t1_imm)
 
             _, scope_imm = self._capture_scope("syn-orch", served)
-            policy_imm = self._make_policy("syn-orch", [("board-qd-imm", "t-qd-imm", ())])
+            policy_imm = self._make_policy("syn-orch", [("board-qd-imm", "t-qd-imm")])
             eng_imm = hd.HostDriverEngine(
                 scope=scope_imm,
                 policy=policy_imm,
@@ -2872,8 +2994,8 @@ class HostDriverTests(unittest.TestCase):
             policy_ctrl = self._make_policy(
                 "syn-orch",
                 [
-                    ("board-fc1", "t-fc1", ("syn-orch",)),
-                    ("board-fc2", "t-fc2", ("syn-orch",)),
+                    ("board-fc1", "t-fc1"),
+                    ("board-fc2", "t-fc2"),
                 ],
             )
             eng_ctrl = hd.HostDriverEngine(
@@ -2962,8 +3084,8 @@ class HostDriverTests(unittest.TestCase):
             policy = self._make_policy(
                 "syn-orch",
                 [
-                    ("board-fa", "t-fa", ("syn-orch",)),
-                    ("board-fb", "t-fb", ("syn-orch",)),
+                    ("board-fa", "t-fa"),
+                    ("board-fb", "t-fb"),
                 ],
             )
             eng = hd.HostDriverEngine(
@@ -3088,7 +3210,7 @@ class HostDriverTests(unittest.TestCase):
         with self.subTest(case="run_boards_returns_engine_stopped_at_entry"):
             calls = {"scope": 0, "policy": 0, "list": 0, "lock": 0, "store": 0, "resolve": 0}
             _, scope = self._capture_scope("syn-orch", served)
-            policy = self._make_policy("syn-orch", [("board-stop", "t-stop", ())])
+            policy = self._make_policy("syn-orch", [("board-stop", "t-stop")])
 
             def _spy_scope(s):
                 calls["scope"] += 1
@@ -3146,7 +3268,7 @@ class HostDriverTests(unittest.TestCase):
         with self.subTest(case="open_held_board_refuses_when_stopped"):
             mid_calls = {"lock": 0, "store": 0}
             _, scope_mid = self._capture_scope("syn-orch", served)
-            policy_mid = self._make_policy("syn-orch", [("board-stop", "t-stop", ())])
+            policy_mid = self._make_policy("syn-orch", [("board-stop", "t-stop")])
             base_res = hp.build_root_orchestrator_resolver()
             eng_ref: list[object] = []
 
@@ -3187,7 +3309,7 @@ class HostDriverTests(unittest.TestCase):
         # (c) shutdown() without stop() preserves engine reuse semantics.
         with self.subTest(case="shutdown_without_stop_preserves_reuse"):
             _, scope_reuse = self._capture_scope("syn-orch", served)
-            policy_reuse = self._make_policy("syn-orch", [("board-stop", "t-stop", ())])
+            policy_reuse = self._make_policy("syn-orch", [("board-stop", "t-stop")])
             eng_reuse = hd.HostDriverEngine(
                 scope=scope_reuse,
                 policy=policy_reuse,
@@ -3220,7 +3342,6 @@ class HostDriverTests(unittest.TestCase):
                 {
                     "board": "board-sr",
                     "tenant": "t-sr",
-                    "h1_recipients": [],
                     "activity_tools": True,
                 }
             ],
@@ -3300,7 +3421,7 @@ class HostDriverTests(unittest.TestCase):
                 )
 
             _, scope = self._capture_scope("syn-orch", served)
-            policy = self._make_policy("syn-orch", [("board-asf", "t-asf", ())])
+            policy = self._make_policy("syn-orch", [("board-asf", "t-asf")])
             eng = hd.HostDriverEngine(
                 scope=scope,
                 policy=policy,
@@ -3419,7 +3540,7 @@ class HostDriverTests(unittest.TestCase):
 
             _, scope_post = self._capture_scope("syn-orch", served)
             policy_post = self._make_policy(
-                "syn-orch", [("board-asf-post", "t-asf-post", ())]
+                "syn-orch", [("board-asf-post", "t-asf-post")]
             )
             driver_post_ref: list[object] = []
 
@@ -3514,7 +3635,6 @@ class HostDriverTests(unittest.TestCase):
                 {
                     "board": "board-dfrd",
                     "tenant": "t-dfrd",
-                    "h1_recipients": [],
                     "activity_tools": True,
                 }
             ],
@@ -3672,7 +3792,7 @@ class HostDriverTests(unittest.TestCase):
             return _prov
 
         _, scope = self._capture_scope("syn-orch", served)
-        policy = self._make_policy("syn-orch", [("board-asf-lg", "t-asf-lg", ())])
+        policy = self._make_policy("syn-orch", [("board-asf-lg", "t-asf-lg")])
         eng = hd.HostDriverEngine(
             scope=scope,
             policy=policy,
@@ -3798,7 +3918,6 @@ class HostDriverTests(unittest.TestCase):
                     "          boards:",
                     "            - board: board-wire-dv",
                     "              tenant: t-wire-dv",
-                    "              h1_recipients: []",
                     "              activity_tools: true",
                     "          self_delivery:",
                     "            origin:",
@@ -3825,7 +3944,6 @@ class HostDriverTests(unittest.TestCase):
                     "          boards:",
                     "            - board: board-wire-dv",
                     "              tenant: t-wire-dv",
-                    "              h1_recipients: []",
                     "              activity_tools: true",
                     "kanban:",
                     "  dispatch_in_gateway: false",
@@ -3974,15 +4092,9 @@ class HostDriverTests(unittest.TestCase):
             if tenant is None:
                 return None
             actor = active_actor[0]
-            grants = (
-                frozenset({ho.GRANT_HANDOFF_SEND, ho.GRANT_PROGRESS_WRITE, ho.GRANT_HEARTBEAT_WRITE})
-                if actor == "syn-owner"
-                else frozenset({ho.GRANT_HANDOFF_ACK})
-            )
             return ho.PrincipalContext(
                 principal_id=actor,
                 scope=ho.Scope(board, tenant, task_id, run_id),
-                grants=grants,
             )
 
         def _scoped_service(board: str, task_id: str, run_id: int):
@@ -4057,7 +4169,6 @@ class HostDriverTests(unittest.TestCase):
         owner_ctx_a = ho.PrincipalContext(
             principal_id="syn-owner",
             scope=ho.Scope("board-seam-a", "t-seam-a", "t_aa110001", 1),
-            grants=frozenset({ho.GRANT_HEARTBEAT_WRITE}),
         )
         slots[("board-seam-a", "t_aa110001", 1)] = svc_a.inspect_task_for_heartbeat(
             owner_ctx_a, summary="seam-insp-a"
@@ -4170,7 +4281,6 @@ class HostDriverTests(unittest.TestCase):
                     "          boards:",
                     "            - board: board-reg-a",
                     "              tenant: t-reg-a",
-                    "              h1_recipients: [syn-recip]",
                     "              activity_tools: true",
                     "          self_delivery:",
                     "            origin:",
@@ -4197,7 +4307,6 @@ class HostDriverTests(unittest.TestCase):
                     "          boards:",
                     "            - board: board-reg-a",
                     "              tenant: t-reg-a",
-                    "              h1_recipients: [syn-recip]",
                     "              activity_tools: true",
                     "kanban:",
                     "  dispatch_in_gateway: false",
@@ -4220,7 +4329,6 @@ class HostDriverTests(unittest.TestCase):
                     "          boards:",
                     "            - board: board-reg-a",
                     "              tenant: t-reg-a",
-                    "              h1_recipients: [syn-recip]",
                     "              activity_tools: true",
                     "kanban:",
                     "  dispatch_in_gateway: false",
@@ -4539,7 +4647,6 @@ class HostDriverTests(unittest.TestCase):
                     {
                         "board": "board-reg-a",
                         "tenant": "t-reg-a",
-                        "h1_recipients": ["syn-recip"],
                         "activity_tools": True,
                     }
                 ],
@@ -4597,11 +4704,9 @@ class HostDriverTests(unittest.TestCase):
                     "          boards:",
                     "            - board: board-iso-xa",
                     "              tenant: t-xa",
-                    "              h1_recipients: [syn-recip]",
                     "              activity_tools: true",
                     "            - board: board-iso-xb",
                     "              tenant: t-xb",
-                    "              h1_recipients: [syn-recip]",
                     "              activity_tools: true",
                     "kanban:",
                     "  dispatch_in_gateway: false",
@@ -4718,7 +4823,6 @@ class HostDriverTests(unittest.TestCase):
                         "          boards:",
                         "            - board: board-uhb-sync",
                         "              tenant: t-sync",
-                        "              h1_recipients: [syn-recip]",
                         "              activity_tools: true",
                         "kanban:",
                         "  dispatch_in_gateway: false",
@@ -4803,7 +4907,7 @@ class HostDriverTests(unittest.TestCase):
                 )
             )
             self.assertFalse(r2_old["ok"])
-            self.assertEqual(r2_old["code"], "unqualified_binding")
+            self.assertEqual(r2_old["code"], "unauthorized")
 
         with self._enter_profile("syn-owner-b"):
             r2_new = json.loads(

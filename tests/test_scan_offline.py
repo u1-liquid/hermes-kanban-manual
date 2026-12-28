@@ -274,7 +274,6 @@ class ScanIntegrationOfflineTests(unittest.TestCase):
         tenant_id: str = TENANT_MAIN,
         task_id: str = TASK_MAIN,
         manual_run_id: int = 242,
-        grants: frozenset[str],
     ) -> handoff.PrincipalContext:
         return handoff.PrincipalContext(
             principal_id=principal_id,
@@ -284,17 +283,6 @@ class ScanIntegrationOfflineTests(unittest.TestCase):
                 task_id=task_id,
                 manual_run_id=manual_run_id,
             ),
-            grants=grants,
-        )
-
-    def _owner_grants(self) -> frozenset[str]:
-        return frozenset(
-            {
-                handoff.GRANT_HANDOFF_SEND,
-                handoff.GRANT_REMINDER_SCAN,
-                handoff.GRANT_PROGRESS_WRITE,
-                handoff.GRANT_HEARTBEAT_WRITE,
-            }
         )
 
     def _assert_existing_controls_then_scan_capability(self) -> None:
@@ -500,7 +488,7 @@ class ScanIntegrationOfflineTests(unittest.TestCase):
             personas=(PERSONA_BOT,),
         )
         h1_svc = handoff.OfflineHandoffService(h1_store, clock)
-        owner_ctx = self._make_principal(OWNER_RORY, grants=self._owner_grants())
+        owner_ctx = self._make_principal(OWNER_RORY)
         insp_box: list[object] = [None]
         h1_rt = watchdog.OfflineH1Runtime(
             service=h1_svc,
@@ -696,7 +684,7 @@ class ScanIntegrationOfflineTests(unittest.TestCase):
             eligible_recipients=(RECIPIENT_REBECCA,),
         )
         svc_b = handoff.OfflineHandoffService(store_b, clock_b)
-        owner_ctx = self._make_principal(OWNER_RORY, grants=self._owner_grants())
+        owner_ctx = self._make_principal(OWNER_RORY)
         h1_rt_b = watchdog.OfflineH1Runtime(service=svc_b, principal_resolver=lambda: owner_ctx)
         snap_b = _make_snapshot()
         deliveries_b: list[dict[str, object]] = []
@@ -829,10 +817,8 @@ class ScanIntegrationOfflineTests(unittest.TestCase):
             personas=(PERSONA_BOT,),
         )
         svc1 = handoff.OfflineHandoffService(store1, clock)
-        owner_ctx = self._make_principal(OWNER_RORY, grants=self._owner_grants())
-        recip_ctx = self._make_principal(
-            RECIPIENT_REBECCA, grants=frozenset({handoff.GRANT_HANDOFF_ACK})
-        )
+        owner_ctx = self._make_principal(OWNER_RORY)
+        recip_ctx = self._make_principal(RECIPIENT_REBECCA)
         active_principal = [owner_ctx]
         active_insp: list[object] = [None]
         h1_rt1 = watchdog.OfflineH1Runtime(
@@ -1652,7 +1638,7 @@ class ScanIntegrationOfflineTests(unittest.TestCase):
                 eligible_recipients=(RECIPIENT_REBECCA,),
             )
             svc_g3 = handoff.OfflineHandoffService(store_g3, clk_g3)
-            owner_ctx_g3 = self._make_principal(OWNER_RORY, grants=self._owner_grants())
+            owner_ctx_g3 = self._make_principal(OWNER_RORY)
             created = svc_g3.create_handoff(
                 owner_ctx_g3,
                 handoff.HandoffPayload(
@@ -1743,7 +1729,7 @@ class ScanIntegrationOfflineTests(unittest.TestCase):
                 eligible_recipients=(RECIPIENT_REBECCA,),
             )
             svc = handoff.OfflineHandoffService(store, clock)
-            owner_ctx = self._make_principal(OWNER_RORY, grants=self._owner_grants())
+            owner_ctx = self._make_principal(OWNER_RORY)
             insp_box: list[object] = [None]
             h1_rt = watchdog.OfflineH1Runtime(
                 service=svc,
@@ -1841,7 +1827,7 @@ class ScanIntegrationOfflineTests(unittest.TestCase):
                 personas=(PERSONA_BOT,),
             )
             svc_a = handoff.OfflineHandoffService(store_a, clock_a)
-            owner_ctx_a = self._make_principal(OWNER_RORY, grants=self._owner_grants())
+            owner_ctx_a = self._make_principal(OWNER_RORY)
             h1_rt_primary = watchdog.OfflineH1Runtime(
                 service=svc_a,
                 principal_resolver=lambda: owner_ctx_a,
@@ -1903,7 +1889,7 @@ class ScanIntegrationOfflineTests(unittest.TestCase):
                 )
             svc_b1 = handoff.OfflineHandoffService(store_b1, clock_b)
             svc_b2 = handoff.OfflineHandoffService(store_b2, clock_b)
-            owner_ctx_b = self._make_principal(OWNER_RORY, grants=self._owner_grants())
+            owner_ctx_b = self._make_principal(OWNER_RORY)
             clock_b.advance(100)
             prog_b2 = svc_b2.record_progress(owner_ctx_b, evidence="divergent progress in second store")
             self.assertIs(prog_b2.advanced, True)
@@ -1964,16 +1950,15 @@ class ScanIntegrationOfflineTests(unittest.TestCase):
             )
             svc_c = handoff.OfflineHandoffService(store_c, clock_c)
             ctx_t1 = self._make_principal(
-                OWNER_RORY, task_id=TASK_MAIN, manual_run_id=242, grants=self._owner_grants()
+                OWNER_RORY, task_id=TASK_MAIN, manual_run_id=242
             )
             ctx_t2 = self._make_principal(
-                OWNER_SANDRA, task_id=TASK_ALT, manual_run_id=243, grants=self._owner_grants()
+                OWNER_SANDRA, task_id=TASK_ALT, manual_run_id=243
             )
             ack_ctx_t1 = self._make_principal(
                 RECIPIENT_REBECCA,
                 task_id=TASK_MAIN,
                 manual_run_id=242,
-                grants=frozenset({handoff.GRANT_HANDOFF_ACK}),
             )
 
             h_t1 = svc_c.create_handoff(
@@ -2199,14 +2184,6 @@ class ScanIntegrationOfflineTests(unittest.TestCase):
                         tenant_id=TENANT_MAIN,
                         task_id=TASK_MAIN,
                         manual_run_id=242,
-                    ),
-                    grants=frozenset(
-                        {
-                            pkg_h.GRANT_HANDOFF_SEND,
-                            pkg_h.GRANT_REMINDER_SCAN,
-                            pkg_h.GRANT_PROGRESS_WRITE,
-                            pkg_h.GRANT_HEARTBEAT_WRITE,
-                        }
                     ),
                 )
                 pkg_h1_rt = pkg_watchdog.OfflineH1Runtime(

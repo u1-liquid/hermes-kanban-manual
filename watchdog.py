@@ -29,6 +29,7 @@ Offline / Host Boundary:
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
+import contextlib
 from dataclasses import dataclass
 import json
 import math
@@ -47,12 +48,17 @@ else:
 TOOLSET_NAME = "kanban"
 H1_TOOL_NAMES = ("kanban_handoff", "kanban_ack")
 ACTIVITY_TOOL_NAMES = ("kanban_progress", "kanban_manual_heartbeat")
+OP_HANDOFF_SEND = "handoff_send"
+OP_HANDOFF_ACK = "handoff_ack"
+OP_PROGRESS = "progress"
+OP_MANUAL_HEARTBEAT = "manual_heartbeat"
 ROUTE_STATUS_UNAVAILABLE = "unavailable"
 ROUTE_UNAVAILABLE_DETAIL = "route_unavailable"
 SCAN_CADENCE_SECONDS = episode_ledger.DEFAULT_SCAN_INTERVAL_SECONDS
 STALE_THRESHOLD_SECONDS = card_predicate.STALE_THRESHOLD_SECONDS
 
 _BOARD_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,127}\Z")
+_RECIPIENT_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
 SAFE_TOKEN_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}\Z")
 _DELIVERY_OUTCOME_STATUSES = frozenset(
     {
@@ -124,6 +130,19 @@ def _validate_scope_args(args: Mapping[str, Any]) -> tuple[str, str, int]:
     return _validate_scope_values(args.get("board"), args.get("task_id"), args.get("run_id"))
 
 
+def _validate_recipient_value(recipient: Any) -> str:
+    if (
+        type(recipient) is not str
+        or not _RECIPIENT_RE.fullmatch(recipient)
+        or recipient in ("self", "custom")
+        or recipient.startswith("persona-")
+    ):
+        raise handoff.ValidationError(
+            "Strict named recipient identifier other than reserved names is required"
+        )
+    return recipient
+
+
 def _validate_keys(
     args: object,
     *,
@@ -149,7 +168,7 @@ class OfflineH1Runtime:
 
     Strictly for offline/synthetic harnesses: never constructed implicitly by
     plugin registration, never reads identity or inspection from payloads or
-    environment, and never elevates grants or auto-creates inspections.
+    environment, and never auto-creates inspections.
     """
 
     def __init__(
@@ -198,10 +217,53 @@ class OfflineH1Runtime:
         self._scoped_principal_resolver = scoped_principal_resolver
         self._inspection_resolver = inspection_resolver
         self._scoped_inspection_resolver = scoped_inspection_resolver
+        self._bound_service_resolver: Optional[
+            Callable[[handoff.PrincipalContext, str], Optional[handoff.OfflineHandoffService]]
+        ] = None
+        self._bound_inspection_resolver: Optional[
+            Callable[[handoff.PrincipalContext, str], Optional[handoff.SyntheticInspection]]
+        ] = None
+        self._bound_write_preparer: Optional[
+            Callable[[handoff.PrincipalContext, str], Optional[Callable[[Any], None]]]
+        ] = None
+        self._verified_inspection_consumer: Optional[
+            Callable[[handoff.PrincipalContext, str], Optional[handoff.SyntheticInspection]]
+        ] = None
         self._immediate_route_unavailable = False
 
     def _enable_immediate_route_unavailable(self) -> None:
         self._immediate_route_unavailable = True
+
+    def _set_bound_resolvers(
+        self,
+        *,
+        bound_service_resolver: Optional[
+            Callable[[handoff.PrincipalContext, str], Optional[handoff.OfflineHandoffService]]
+        ] = None,
+        bound_inspection_resolver: Optional[
+            Callable[[handoff.PrincipalContext, str], Optional[handoff.SyntheticInspection]]
+        ] = None,
+        bound_write_preparer: Optional[
+            Callable[[handoff.PrincipalContext, str], Optional[Callable[[Any], None]]]
+        ] = None,
+        verified_inspection_consumer: Optional[
+            Callable[[handoff.PrincipalContext, str], Optional[handoff.SyntheticInspection]]
+        ] = None,
+    ) -> None:
+        if bound_service_resolver is not None and not callable(bound_service_resolver):
+            raise TypeError("bound_service_resolver must be callable or None")
+        if bound_inspection_resolver is not None and not callable(bound_inspection_resolver):
+            raise TypeError("bound_inspection_resolver must be callable or None")
+        if bound_write_preparer is not None and not callable(bound_write_preparer):
+            raise TypeError("bound_write_preparer must be callable or None")
+        if verified_inspection_consumer is not None and not callable(
+            verified_inspection_consumer
+        ):
+            raise TypeError("verified_inspection_consumer must be callable or None")
+        self._bound_service_resolver = bound_service_resolver
+        self._bound_inspection_resolver = bound_inspection_resolver
+        self._bound_write_preparer = bound_write_preparer
+        self._verified_inspection_consumer = verified_inspection_consumer
 
     @property
     def _commits_immediate_route_unavailable(self) -> bool:
@@ -216,6 +278,7 @@ class OfflineH1Runtime:
         return (
             self._inspection_resolver is not None
             or self._scoped_inspection_resolver is not None
+            or self._bound_inspection_resolver is not None
         )
 
     def resolve_service_for(
@@ -230,6 +293,22 @@ class OfflineH1Runtime:
                 return None
             return resolved
         return self._service
+
+    def _resolve_service_for_bound(
+        self,
+        bound: handoff.PrincipalContext,
+        operation: str,
+    ) -> Optional[handoff.OfflineHandoffService]:
+        if self._bound_service_resolver is not None:
+            resolved = self._bound_service_resolver(bound, operation)
+            if resolved is None or not isinstance(resolved, handoff.OfflineHandoffService):
+                return None
+            return resolved
+        return self.resolve_service_for(
+            bound.scope.board_id,
+            bound.scope.task_id,
+            bound.scope.manual_run_id,
+        )
 
     def resolve_principal(self) -> Optional[handoff.PrincipalContext]:
         if self._principal_resolver is None:
@@ -276,6 +355,43 @@ class OfflineH1Runtime:
                 return None
             return resolved
         return self.resolve_inspection()
+
+    def _resolve_inspection_for_bound(
+        self,
+        bound: handoff.PrincipalContext,
+        operation: str,
+    ) -> Optional[handoff.SyntheticInspection]:
+        if self._bound_inspection_resolver is not None:
+            resolved = self._bound_inspection_resolver(bound, operation)
+            if resolved is None or not isinstance(resolved, handoff.SyntheticInspection):
+                return None
+            return resolved
+        return self.resolve_inspection_for(
+            bound.scope.board_id,
+            bound.scope.task_id,
+            bound.scope.manual_run_id,
+        )
+
+    def _prepare_bound_write(
+        self,
+        bound: handoff.PrincipalContext,
+        operation: str,
+    ) -> Optional[Callable[[Any], None]]:
+        if self._bound_write_preparer is None:
+            return None
+        return self._bound_write_preparer(bound, operation)
+
+    def _consume_inspection_after_write_revalidation(
+        self,
+        bound: handoff.PrincipalContext,
+        operation: str,
+    ) -> Optional[handoff.SyntheticInspection]:
+        if self._verified_inspection_consumer is not None:
+            resolved = self._verified_inspection_consumer(bound, operation)
+            if resolved is None or not isinstance(resolved, handoff.SyntheticInspection):
+                return None
+            return resolved
+        return self._resolve_inspection_for_bound(bound, operation)
 
 
 def _is_positive_finite(value: Any) -> bool:
@@ -533,6 +649,20 @@ class OfflineScanRuntime:
     def approved_scopes(self) -> frozenset[card_predicate.ApprovedBoardScope]:
         return self._approved_scopes
 
+    def update_approved_scopes(
+        self,
+        approved_scopes: Iterable[card_predicate.ApprovedBoardScope],
+    ) -> None:
+        validated_scopes = tuple(approved_scopes)
+        if not validated_scopes or not all(
+            isinstance(scope, card_predicate.ApprovedBoardScope)
+            for scope in validated_scopes
+        ):
+            raise ValueError(
+                "approved_scopes must be a non-empty iterable of ApprovedBoardScope"
+            )
+        self._approved_scopes = frozenset(validated_scopes)
+
     @property
     def cadence_seconds(self) -> float:
         return self._cadence_seconds
@@ -660,9 +790,18 @@ def _lookup_activity_snapshot(
     if snapshot.tenant is None or not h1_runtimes:
         return (None, None)
     matched: list[handoff.TaskSnapshot] = []
+    seen_stores: set[int] = set()
     for rt in h1_runtimes:
         try:
-            task_snap = rt.service._store.get_task_snapshot(
+            store = rt.service._store
+        except Exception:
+            return (None, "activity_store_error")
+        store_id = id(store)
+        if store_id in seen_stores:
+            continue
+        seen_stores.add(store_id)
+        try:
+            task_snap = store.get_task_snapshot(
                 board_id=snapshot.board_identity,
                 tenant_id=snapshot.tenant,
                 task_id=snapshot.task.id,
@@ -815,7 +954,8 @@ class H1Coordinator:
         board: str,
         task_id: str,
         run_id: int,
-        required_grant: str,
+        operation: str,
+        require_inspection_binding: bool = False,
     ) -> tuple[handoff.OfflineHandoffService, handoff.PrincipalContext]:
         if self._runtime is None:
             raise handoff.HandoffError(
@@ -836,13 +976,12 @@ class H1Coordinator:
             raise handoff.ScopeMismatchError(
                 "Explicit board/task_id/run_id does not match bound persistent scope"
             )
-        if not isinstance(bound.grants, (frozenset, set)) or required_grant not in bound.grants:
-            raise handoff.AuthorizationError(f"Missing required operation grant: {required_grant}")
-        service = self._runtime.resolve_service_for(
-            bound.scope.board_id,
-            bound.scope.task_id,
-            bound.scope.manual_run_id,
-        )
+        if require_inspection_binding and not self._runtime.has_inspection_binding:
+            raise handoff.HandoffError(
+                "Qualified trusted inspection binding required for manual heartbeat",
+                code="unqualified_binding",
+            )
+        service = self._runtime._resolve_service_for_bound(bound, operation)
         if service is None:
             raise handoff.HandoffError(
                 "Qualified persistent H1 storage service is unavailable",
@@ -857,28 +996,31 @@ class H1Coordinator:
         *,
         handoff_id: str,
         attempt_id: int,
+        attempt_number: Optional[int] = None,
     ) -> dict[str, Any]:
-        # Notification route is unavailable in this slice; never fabricate delivery,
-        # elevate caller grants, retry recording, leak exceptions, or invent details.
-        if not isinstance(bound.grants, (frozenset, set)) or (
-            handoff.GRANT_REMINDER_SCAN not in bound.grants
-        ):
-            return {
-                "attempt_outcome": "in_flight",
-                "attempt_recorded": False,
-                "attempt_applied": False,
-                "attempt_recording_status": "no_authority",
-                "attempt_recording_reason": "missing_reminder_scan_grant",
-                "attempt_detail": None,
-            }
-        try:
-            rec = service.record_attempt_result(
-                bound,
+        # Notification route is unavailable in this slice; record proven non-send atomically.
+        pre_send_ctx_fn = getattr(service, "_atomic_pre_send_non_send", None)
+        pre_send_cm = (
+            pre_send_ctx_fn(
+                scope=bound.scope,
                 handoff_id=handoff_id,
                 attempt_id=attempt_id,
-                outcome="failed",
+                attempt_number=attempt_number,
                 detail=ROUTE_UNAVAILABLE_DETAIL,
             )
+            if callable(pre_send_ctx_fn)
+            else contextlib.nullcontext()
+        )
+        try:
+            with pre_send_cm:
+                rec = service.record_attempt_result(
+                    bound,
+                    handoff_id=handoff_id,
+                    attempt_id=attempt_id,
+                    outcome="failed",
+                    detail=ROUTE_UNAVAILABLE_DETAIL,
+                    attempt_number=attempt_number,
+                )
         except Exception:
             return {
                 "attempt_outcome": "unknown",
@@ -928,11 +1070,12 @@ class H1Coordinator:
                 forbidden=_FORBIDDEN_HANDOFF_KEYS,
             )
             board, task_id, run_id = _validate_scope_args(checked)
+            recipient = _validate_recipient_value(checked["recipient"])
             service, bound = self._require_bound_context(
                 board=board,
                 task_id=task_id,
                 run_id=run_id,
-                required_grant=handoff.GRANT_HANDOFF_SEND,
+                operation=OP_HANDOFF_SEND,
             )
 
             artifacts_raw = checked.get("artifacts", ())
@@ -940,7 +1083,7 @@ class H1Coordinator:
                 raise handoff.ValidationError("artifacts must be a list or tuple of relative paths")
             payload = {
                 "request_id": checked["request_id"],
-                "recipient_id": checked["recipient"],
+                "recipient_id": recipient,
                 "report_kind": checked["report"],
                 "summary": checked["summary"],
                 "completed": checked["completed"],
@@ -950,11 +1093,21 @@ class H1Coordinator:
             }
 
             assert self._runtime is not None
+            before_write = self._runtime._prepare_bound_write(
+                bound, OP_HANDOFF_SEND
+            )
             commit_immediate_unavailable = self._runtime._commits_immediate_route_unavailable
             if commit_immediate_unavailable:
-                result = service._create_handoff_immediate_route_unavailable(bound, payload)
+                result = service._create_handoff_immediate_route_unavailable(
+                    bound, payload, before_write=before_write
+                )
             else:
-                result = service.create_handoff(bound, payload)
+                result = service._create_handoff(
+                    bound,
+                    payload,
+                    immediate_route_unavailable=False,
+                    before_write=before_write,
+                )
         except handoff.HandoffError as exc:
             return _error_response(exc.code, str(exc))
         except Exception as exc:
@@ -981,6 +1134,7 @@ class H1Coordinator:
                     bound,
                     handoff_id=result.handoff_id,
                     attempt_id=elig.attempt_id,
+                    attempt_number=elig.attempt_number,
                 )
             notification_section: dict[str, Any] = {
                 "eligible": elig.eligible,
@@ -1054,15 +1208,27 @@ class H1Coordinator:
                 board=board,
                 task_id=task_id,
                 run_id=run_id,
-                required_grant=handoff.GRANT_HANDOFF_ACK,
+                operation=OP_HANDOFF_ACK,
             )
 
-            replayed = service.get_handoff(bound, handoff_id)
-            receipt = service.ack_handoff(
-                bound,
-                handoff_id=handoff_id,
-                origin_comment_id=replayed.comment_id,
+            assert self._runtime is not None
+            before_write = self._runtime._prepare_bound_write(
+                bound, OP_HANDOFF_ACK
             )
+            if before_write is not None:
+                receipt = service._ack_handoff(
+                    bound,
+                    handoff_id=handoff_id,
+                    origin_comment_id=None,
+                    before_write=before_write,
+                )
+            else:
+                replayed = service.get_handoff(bound, handoff_id)
+                receipt = service.ack_handoff(
+                    bound,
+                    handoff_id=handoff_id,
+                    origin_comment_id=replayed.comment_id,
+                )
             return json.dumps(
                 {
                     "ok": True,
@@ -1097,12 +1263,6 @@ class H1Coordinator:
                 forbidden=_FORBIDDEN_ACTIVITY_KEYS,
             )
             board, task_id, run_id = _validate_scope_args(checked)
-            service, bound = self._require_bound_context(
-                board=board,
-                task_id=task_id,
-                run_id=run_id,
-                required_grant=handoff.GRANT_PROGRESS_WRITE,
-            )
             evidence = checked["evidence"]
             if isinstance(evidence, Mapping):
                 for key in evidence:
@@ -1110,7 +1270,19 @@ class H1Coordinator:
                         raise handoff.IdentityOverrideError(
                             f"Forbidden inspection field in evidence: {key}"
                         )
-            result = service.record_progress(bound, evidence=evidence)
+            service, bound = self._require_bound_context(
+                board=board,
+                task_id=task_id,
+                run_id=run_id,
+                operation=OP_PROGRESS,
+            )
+            assert self._runtime is not None
+            before_write = self._runtime._prepare_bound_write(
+                bound, OP_PROGRESS
+            )
+            result = service._record_progress(
+                bound, evidence=evidence, before_write=before_write
+            )
             return json.dumps(
                 {
                     "ok": True,
@@ -1150,23 +1322,31 @@ class H1Coordinator:
                 board=board,
                 task_id=task_id,
                 run_id=run_id,
-                required_grant=handoff.GRANT_HEARTBEAT_WRITE,
+                operation=OP_MANUAL_HEARTBEAT,
+                require_inspection_binding=True,
             )
             assert self._runtime is not None
-            if not self._runtime.has_inspection_binding:
-                raise handoff.HandoffError(
-                    "Qualified trusted inspection binding required for manual heartbeat",
-                    code="unqualified_binding",
-                )
-            inspection = self._runtime.resolve_inspection_for(
-                bound.scope.board_id,
-                bound.scope.task_id,
-                bound.scope.manual_run_id,
+            before_write = self._runtime._prepare_bound_write(
+                bound, OP_MANUAL_HEARTBEAT
             )
-            result = service.record_manual_heartbeat(
+
+            def _resolve_inspection_late() -> Optional[handoff.SyntheticInspection]:
+                assert self._runtime is not None
+                if before_write is not None:
+                    return self._runtime._consume_inspection_after_write_revalidation(
+                        bound,
+                        OP_MANUAL_HEARTBEAT,
+                    )
+                return self._runtime._resolve_inspection_for_bound(
+                    bound,
+                    OP_MANUAL_HEARTBEAT,
+                )
+
+            result = service._record_manual_heartbeat(
                 bound,
-                inspection=inspection,
+                inspection_resolver=_resolve_inspection_late,
                 note=checked["note"],
+                before_write=before_write,
             )
             return json.dumps(
                 {
@@ -1241,18 +1421,8 @@ class H1Coordinator:
         attempt_id: int,
         outcome: str,
         detail: str,
+        attempt_number: Optional[int] = None,
     ) -> dict[str, Any]:
-        if not isinstance(bound.grants, (frozenset, set)) or (
-            handoff.GRANT_REMINDER_SCAN not in bound.grants
-        ):
-            return {
-                "attempt_outcome": "in_flight",
-                "attempt_recorded": False,
-                "attempt_applied": False,
-                "attempt_recording_status": "no_authority",
-                "attempt_recording_reason": "missing_reminder_scan_grant",
-                "attempt_detail": None,
-            }
         safe_detail = detail[:handoff.MAX_SUMMARY_LEN] if isinstance(detail, str) else ""
         try:
             rec = service.record_attempt_result(
@@ -1261,6 +1431,7 @@ class H1Coordinator:
                 attempt_id=attempt_id,
                 outcome=outcome,
                 detail=safe_detail,
+                attempt_number=attempt_number,
             )
         except Exception:
             return {
@@ -1352,6 +1523,7 @@ class H1Coordinator:
                 bound,
                 handoff_id=hid,
                 attempt_id=dec.attempt_id,
+                attempt_number=dec.attempt_number,
             )
             admitted_reports.append(
                 {
@@ -1705,7 +1877,7 @@ class H1Coordinator:
         decisions_out: dict[str, dict[str, Any]] = {}
         for hid, dec in scan_result.decisions.items():
             if not (dec.admitted and dec.attempt_id is not None):
-                decisions_out[hid] = {
+                non_admitted_entry: dict[str, Any] = {
                     "eligible": dec.eligible,
                     "admitted": dec.admitted,
                     "attempt_id": dec.attempt_id,
@@ -1714,10 +1886,17 @@ class H1Coordinator:
                     "admitted_at": dec.admitted_at,
                     "reason": dec.reason,
                     "route_status": None,
-                    "delivery_status": None,
+                    "delivery_status": (
+                        "unresolved_unknown"
+                        if dec.reason == "unresolved_unknown"
+                        else None
+                    ),
                     "delivered": False,
                     "transient": False,
                 }
+                if dec.reason == "unresolved_unknown":
+                    non_admitted_entry["attempt_outcome"] = "unknown"
+                decisions_out[hid] = non_admitted_entry
                 continue
 
             # Revalidate persisted handoff state and recipient before any delivery attempt.
@@ -1738,14 +1917,28 @@ class H1Coordinator:
                     if replayed is not None and replayed.acked
                     else ("scanner_stopped" if self._stopped else (guard_reason if not guard_ok else "revalidation_failed"))
                 )
-                recording = self._record_h1_attempt_outcome(
-                    service,
-                    bound,
-                    handoff_id=hid,
-                    attempt_id=dec.attempt_id,
-                    outcome="failed",
-                    detail=detail,
+                pre_send_ctx_fn = getattr(service, "_atomic_pre_send_non_send", None)
+                pre_send_cm = (
+                    pre_send_ctx_fn(
+                        scope=bound.scope,
+                        handoff_id=hid,
+                        attempt_id=dec.attempt_id,
+                        attempt_number=dec.attempt_number,
+                        detail=detail[:handoff.MAX_SUMMARY_LEN],
+                    )
+                    if (replayed is not None and callable(pre_send_ctx_fn))
+                    else contextlib.nullcontext()
                 )
+                with pre_send_cm:
+                    recording = self._record_h1_attempt_outcome(
+                        service,
+                        bound,
+                        handoff_id=hid,
+                        attempt_id=dec.attempt_id,
+                        outcome="failed",
+                        detail=detail,
+                        attempt_number=dec.attempt_number,
+                    )
                 entry = {
                     "handoff_id": hid,
                     "recipient_id": replayed.recipient_id if replayed is not None else None,
@@ -1787,6 +1980,7 @@ class H1Coordinator:
                     attempt_id=dec.attempt_id,
                     outcome="unknown",
                     detail=prior_unknown_detail,
+                    attempt_number=dec.attempt_number,
                 )
                 entry = {
                     "handoff_id": hid,
@@ -1826,6 +2020,7 @@ class H1Coordinator:
                     bound,
                     handoff_id=hid,
                     attempt_id=dec.attempt_id,
+                    attempt_number=dec.attempt_number,
                 )
                 entry = {
                     "handoff_id": hid,
@@ -1929,6 +2124,31 @@ class H1Coordinator:
                     delivery_status = "unknown"
                     malformed_receipt = bool(outcome.malformed_receipt)
 
+            # Persist attempt-bound producer outcome immediately after delivery so restart
+            # reconciliation can resolve an interrupted in_flight attempt without guessing.
+            persist_outcome_fn = getattr(
+                service._store, "record_producer_attempt_outcome", None
+            )
+            if callable(persist_outcome_fn) and dec.attempt_number is not None:
+                try:
+                    raw_now = scan_rt.read_clock()
+                    rec_ts = int(raw_now) if raw_now is not None else int(service._clock.now())
+                    persist_outcome_fn(
+                        board_id=replayed.board_id,
+                        tenant_id=replayed.tenant_id,
+                        task_id=replayed.task_id,
+                        manual_run_id=replayed.manual_run_id,
+                        handoff_id=hid,
+                        attempt_id=dec.attempt_id,
+                        attempt_number=dec.attempt_number,
+                        outcome=mapped_outcome,
+                        proven_non_send=(mapped_outcome == "failed"),
+                        recorded_at=rec_ts,
+                        detail=mapped_detail,
+                    )
+                except Exception:
+                    pass
+
             recording = self._record_h1_attempt_outcome(
                 service,
                 bound,
@@ -1936,6 +2156,7 @@ class H1Coordinator:
                 attempt_id=dec.attempt_id,
                 outcome=mapped_outcome,
                 detail=mapped_detail,
+                attempt_number=dec.attempt_number,
             )
             entry = {
                 "handoff_id": hid,
@@ -2193,7 +2414,7 @@ class H1Coordinator:
                         scan_rt,
                         lease,
                         snap,
-                        now_ts=now_ts,
+                        now_ts=fresh_now,
                         h1_runtimes=h1_runtimes,
                     )
                 except episode_ledger.LedgerError as exc:

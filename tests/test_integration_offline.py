@@ -108,7 +108,6 @@ class H1OfflineIntegrationTests(unittest.TestCase):
         principal_id: str,
         *,
         task_id: str,
-        grants: frozenset[str],
         board_id: str = SYN_BOARD,
         tenant_id: str = SYN_TENANT,
         manual_run_id: int = 1,
@@ -123,7 +122,6 @@ class H1OfflineIntegrationTests(unittest.TestCase):
                 task_id=task_id,
                 manual_run_id=manual_run_id,
             ),
-            grants=grants,
         )
 
     def test_01_manifest_preserves_controls_and_declares_h1_tools(self) -> None:
@@ -310,7 +308,6 @@ class H1OfflineIntegrationTests(unittest.TestCase):
             self._make_principal(
                 SYN_OWNER,
                 task_id=SYN_TASK_ACK,
-                grants=frozenset({handoff.GRANT_HANDOFF_SEND, handoff.GRANT_REMINDER_SCAN}),
             )
         ]
         runtime = watchdog.OfflineH1Runtime(
@@ -355,7 +352,7 @@ class H1OfflineIntegrationTests(unittest.TestCase):
             ("sender_id", SYN_OWNER),
             ("principal_id", SYN_OWNER),
             ("owner_id", SYN_OWNER),
-            ("grants", [handoff.GRANT_HANDOFF_SEND]),
+            ("grants", ["handoff:send"]),
             ("handoff_id", "h1_111111111111111111111111"),
             ("server_time", 1_700_000_000),
         ):
@@ -427,29 +424,14 @@ class H1OfflineIntegrationTests(unittest.TestCase):
         owner_ctx = self._make_principal(
             SYN_OWNER,
             task_id=SYN_TASK_ACK,
-            grants=frozenset({handoff.GRANT_HANDOFF_SEND, handoff.GRANT_REMINDER_SCAN}),
-        )
-        owner_with_ack_grant = self._make_principal(
-            SYN_OWNER,
-            task_id=SYN_TASK_ACK,
-            grants=frozenset(
-                {handoff.GRANT_HANDOFF_SEND, handoff.GRANT_REMINDER_SCAN, handoff.GRANT_HANDOFF_ACK}
-            ),
         )
         other_ack_ctx = self._make_principal(
             SYN_OTHER,
             task_id=SYN_TASK_ACK,
-            grants=frozenset({handoff.GRANT_HANDOFF_ACK}),
-        )
-        recipient_ungranted_ctx = self._make_principal(
-            SYN_RECIPIENT,
-            task_id=SYN_TASK_ACK,
-            grants=frozenset(),
         )
         recipient_ack_ctx = self._make_principal(
             SYN_RECIPIENT,
             task_id=SYN_TASK_ACK,
-            grants=frozenset({handoff.GRANT_HANDOFF_ACK}),
         )
 
         active_principal = [owner_ctx]
@@ -521,14 +503,6 @@ class H1OfflineIntegrationTests(unittest.TestCase):
         self.assertFalse(conflict["ok"])
         self.assertEqual(conflict["code"], "idempotency_conflict")
 
-        # Revoked grant fails closed before replay.
-        active_principal[0] = self._make_principal(
-            SYN_OWNER, task_id=SYN_TASK_ACK, grants=frozenset()
-        )
-        revoked_replay = ctx1.call("kanban_handoff", handoff_args)
-        self.assertFalse(revoked_replay["ok"])
-        self.assertEqual(revoked_replay["code"], "unauthorized")
-
         # 2. Wrong actors refused for kanban_ack.
         ack_args = {
             "board": SYN_BOARD,
@@ -541,15 +515,10 @@ class H1OfflineIntegrationTests(unittest.TestCase):
         self.assertFalse(refused_other["ok"])
         self.assertEqual(refused_other["code"], "unauthorized")
 
-        active_principal[0] = owner_with_ack_grant
+        active_principal[0] = owner_ctx
         refused_owner = ctx1.call("kanban_ack", ack_args)
         self.assertFalse(refused_owner["ok"])
         self.assertEqual(refused_owner["code"], "recipient_mismatch")
-
-        active_principal[0] = recipient_ungranted_ctx
-        refused_ungranted = ctx1.call("kanban_ack", ack_args)
-        self.assertFalse(refused_ungranted["ok"])
-        self.assertEqual(refused_ungranted["code"], "unauthorized")
 
         self.assertFalse(svc1.get_handoff(owner_ctx, hid).acked)
 
@@ -717,7 +686,6 @@ class H1OfflineIntegrationTests(unittest.TestCase):
         owner_ctx = self._make_principal(
             SYN_OWNER,
             task_id=SYN_TASK_REM,
-            grants=frozenset({handoff.GRANT_HANDOFF_SEND, handoff.GRANT_REMINDER_SCAN}),
         )
         runtime1 = watchdog.OfflineH1Runtime(
             service=svc1,
@@ -887,7 +855,6 @@ class H1OfflineIntegrationTests(unittest.TestCase):
         hold_ctx = self._make_principal(
             SYN_OWNER,
             task_id=SYN_TASK_HOLD,
-            grants=frozenset({handoff.GRANT_HANDOFF_SEND, handoff.GRANT_REMINDER_SCAN}),
         )
         active = [hold_ctx]
         runtime = watchdog.OfflineH1Runtime(
@@ -926,51 +893,35 @@ class H1OfflineIntegrationTests(unittest.TestCase):
             "hold",
         )
 
-        # Case B: Sender with GRANT_HANDOFF_SEND only (no GRANT_REMINDER_SCAN) gets no added grant.
-        send_only_ctx = self._make_principal(
+        # Case B: Unresolved in_flight immediate attempt suppresses reminder overlap without guessing unsent.
+        inflight_ctx = self._make_principal(
             SYN_OWNER,
             task_id=SYN_TASK_NO_SCAN_GRANT,
-            grants=frozenset({handoff.GRANT_HANDOFF_SEND}),
         )
-        active[0] = send_only_ctx
-        res_send_only = ctx.call(
-            "kanban_handoff",
+        created_inflight = svc.create_handoff(
+            inflight_ctx,
             {
-                "board": SYN_BOARD,
-                "task_id": SYN_TASK_NO_SCAN_GRANT,
-                "run_id": 1,
                 "request_id": "req-syn-noscan-001",
-                "recipient": SYN_RECIPIENT,
-                "report": "intermediate",
-                "summary": "Handoff without reminder scan grant",
+                "recipient_id": SYN_RECIPIENT,
+                "report_kind": "intermediate",
+                "summary": "Handoff with unresolved in_flight attempt",
                 "completed": "Prepared payload",
                 "remaining": "Await ack",
                 "next_action": "Inspect handoff",
             },
         )
-        self.assertTrue(res_send_only["ok"], res_send_only)
-        notif_so = res_send_only["notification"]
-        self.assertTrue(notif_so["admitted"])
-        self.assertEqual(notif_so["route_status"], "unavailable")
-        self.assertEqual(notif_so["delivery_status"], "unavailable")
-        self.assertFalse(notif_so["delivered"])
-        self.assertFalse(notif_so["transient"])
-        # Because GRANT_REMINDER_SCAN was not held, handler did not elevate grants to record outcome.
-        self.assertEqual(notif_so["attempt_outcome"], "in_flight")
-        self.assertFalse(notif_so["attempt_recorded"])
+        self.assertTrue(created_inflight.persisted)
+        self.assertTrue(created_inflight.notification.admitted)
+        self.assertEqual(store.list_attempts(created_inflight.handoff_id)[0].status, "in_flight")
 
-        # Subsequent reminder scan as authorized scanner respects in_flight overlap prevention.
+        # Subsequent reminder scan respects in_flight overlap prevention.
         clock.advance(1200)
-        active[0] = self._make_principal(
-            SYN_OWNER,
-            task_id=SYN_TASK_NO_SCAN_GRANT,
-            grants=frozenset({handoff.GRANT_REMINDER_SCAN}),
-        )
+        active[0] = inflight_ctx
         scan_inflight = coordinator.scan_once()
         self.assertTrue(scan_inflight["ok"])
         self.assertEqual(scan_inflight["admitted"], [])
         self.assertEqual(
-            scan_inflight["decisions"][res_send_only["persistence"]["handoff_id"]]["reason"],
+            scan_inflight["decisions"][created_inflight.handoff_id]["reason"],
             "in_flight",
         )
 
@@ -992,6 +943,7 @@ class H1OfflineIntegrationTests(unittest.TestCase):
                 attempt_id: int,
                 outcome: str,
                 detail: str = "",
+                attempt_number: int | None = None,
             ):
                 self.record_calls.append((handoff_id, attempt_id, outcome, detail))
                 fault = self.faults_by_handoff.pop(handoff_id, None)
@@ -1002,12 +954,35 @@ class H1OfflineIntegrationTests(unittest.TestCase):
                     raise fault
                 if isinstance(fault, tuple) and fault[0] == "already_resolved":
                     _, prior_outcome, prior_detail = fault
+                    if prior_outcome == "failed":
+                        eff_num = attempt_number
+                        if eff_num is None:
+                            matched = [
+                                a.attempt_number
+                                for a in self._store.list_attempts(handoff_id)
+                                if a.attempt_id == attempt_id
+                            ]
+                            eff_num = matched[0] if matched else 1
+                        self._store.record_producer_attempt_outcome(
+                            board_id=ctx.scope.board_id,
+                            tenant_id=ctx.scope.tenant_id,
+                            task_id=ctx.scope.task_id,
+                            manual_run_id=ctx.scope.manual_run_id,
+                            handoff_id=handoff_id,
+                            attempt_id=attempt_id,
+                            attempt_number=eff_num,
+                            outcome="failed",
+                            proven_non_send=True,
+                            recorded_at=self._clock.now(),
+                            detail=prior_detail,
+                        )
                     prior = super().record_attempt_result(
                         ctx,
                         handoff_id=handoff_id,
                         attempt_id=attempt_id,
                         outcome=prior_outcome,
                         detail=prior_detail,
+                        attempt_number=attempt_number,
                     )
                     assert prior.applied is True
                     return super().record_attempt_result(
@@ -1016,6 +991,7 @@ class H1OfflineIntegrationTests(unittest.TestCase):
                         attempt_id=attempt_id,
                         outcome=outcome,
                         detail=detail,
+                        attempt_number=attempt_number,
                     )
                 return super().record_attempt_result(
                     ctx,
@@ -1023,6 +999,7 @@ class H1OfflineIntegrationTests(unittest.TestCase):
                     attempt_id=attempt_id,
                     outcome=outcome,
                     detail=detail,
+                    attempt_number=attempt_number,
                 )
 
         return _RecordingBoundaryFaultService(store, clock)
@@ -1053,12 +1030,6 @@ class H1OfflineIntegrationTests(unittest.TestCase):
         owner_full_ctx = self._make_principal(
             SYN_OWNER,
             task_id=task_id,
-            grants=frozenset({handoff.GRANT_HANDOFF_SEND, handoff.GRANT_REMINDER_SCAN}),
-        )
-        owner_send_only_ctx = self._make_principal(
-            SYN_OWNER,
-            task_id=task_id,
-            grants=frozenset({handoff.GRANT_HANDOFF_SEND}),
         )
         active = [owner_full_ctx]
         runtime1 = watchdog.OfflineH1Runtime(
@@ -1195,42 +1166,18 @@ class H1OfflineIntegrationTests(unittest.TestCase):
         self.assertIsNone(notif_already.get("attempt_detail"))
         self.assertEqual(len([c for c in svc1.record_calls if c[0] == hid_already]), 1)
 
-        # 5. No authority (GRANT_HANDOFF_SEND only) -> distinct from failure and already_resolved.
-        active[0] = owner_send_only_ctx
-        res_noauth = ctx1.call("kanban_handoff", make_args("req-create-noauth"))
-        self.assertTrue(res_noauth["ok"], res_noauth)
-        hid_noauth = res_noauth["persistence"]["handoff_id"]
-        cid_noauth = res_noauth["persistence"]["comment_id"]
-        notif_noauth = res_noauth["notification"]
-        self.assertTrue(notif_noauth["admitted"])
-        self.assertEqual(notif_noauth["route_status"], "unavailable")
-        self.assertEqual(notif_noauth["delivery_status"], "unavailable")
-        self.assertFalse(notif_noauth["delivered"])
-        self.assertFalse(notif_noauth["transient"])
-        self.assertEqual(notif_noauth.get("attempt_recording_status"), "no_authority")
-        self.assertEqual(
-            notif_noauth.get("attempt_recording_reason"),
-            "missing_reminder_scan_grant",
-        )
-        self.assertIs(notif_noauth.get("attempt_recorded"), False)
-        self.assertIs(notif_noauth.get("attempt_applied"), False)
-        self.assertEqual(notif_noauth.get("attempt_outcome"), "in_flight")
-        self.assertIsNone(notif_noauth.get("attempt_detail"))
-        self.assertEqual(len([c for c in svc1.record_calls if c[0] == hid_noauth]), 0)
-
-        # Verify all 4 admitted states are mutually distinct.
+        # Verify all 3 admitted recording states are mutually distinct.
         distinct_statuses = {
             notif_ok["attempt_recording_status"],
             notif_fail["attempt_recording_status"],
             notif_already["attempt_recording_status"],
-            notif_noauth["attempt_recording_status"],
         }
         self.assertEqual(
             distinct_statuses,
-            {"recorded", "recording_failed", "already_resolved", "no_authority"},
+            {"recorded", "recording_failed", "already_resolved"},
         )
 
-        # 6. Real close and reopen: verify durable handoffs, attempt rows, and dedup on scan.
+        # 5. Real close and reopen: verify durable handoffs, attempt rows, and dedup on scan.
         store1.close()
         store2 = self._open_store(db_path)
         svc2 = handoff.OfflineHandoffService(store2, clock)
@@ -1239,7 +1186,6 @@ class H1OfflineIntegrationTests(unittest.TestCase):
             (hid_herr, cid_herr),
             (hid_ok, cid_ok),
             (hid_already, cid_already),
-            (hid_noauth, cid_noauth),
         ):
             replayed = svc2.get_handoff(owner_full_ctx, hid)
             self.assertEqual(replayed.comment_id, expected_cid)
@@ -1265,11 +1211,6 @@ class H1OfflineIntegrationTests(unittest.TestCase):
         self.assertEqual(att_already[0].status, "failed")
         self.assertEqual(att_already[0].outcome_detail, "prior_external_marker")
 
-        att_noauth = store2.list_attempts(hid_noauth)
-        self.assertEqual(len(att_noauth), 1)
-        self.assertEqual(att_noauth[0].status, "in_flight")
-        self.assertIsNone(att_noauth[0].outcome_detail)
-
         clock.advance(1200)
         runtime2 = watchdog.OfflineH1Runtime(
             service=svc2,
@@ -1280,7 +1221,7 @@ class H1OfflineIntegrationTests(unittest.TestCase):
         scan_after_reopen = coordinator2.scan_once()
         self.assertTrue(scan_after_reopen["ok"], scan_after_reopen)
         self.assertTrue(scan_after_reopen["scanned"])
-        for in_flight_hid in (hid_fail, hid_herr, hid_noauth):
+        for in_flight_hid in (hid_fail, hid_herr):
             self.assertFalse(scan_after_reopen["decisions"][in_flight_hid]["admitted"])
             self.assertEqual(
                 scan_after_reopen["decisions"][in_flight_hid]["reason"],
@@ -1317,12 +1258,10 @@ class H1OfflineIntegrationTests(unittest.TestCase):
         owner_ctx = self._make_principal(
             SYN_OWNER,
             task_id=task_id,
-            grants=frozenset({handoff.GRANT_HANDOFF_SEND, handoff.GRANT_REMINDER_SCAN}),
         )
         recipient_ctx = self._make_principal(
             SYN_RECIPIENT,
             task_id=task_id,
-            grants=frozenset({handoff.GRANT_HANDOFF_ACK}),
         )
         active = [owner_ctx]
         runtime1 = watchdog.OfflineH1Runtime(
@@ -1499,21 +1438,26 @@ class H1OfflineIntegrationTests(unittest.TestCase):
         self.assertFalse(scan_reopen_early["scanned"])
         self.assertEqual(scan_reopen_early["skipped_reason"], "scan_interval")
 
-        # After cooldown (+1200s total): hid_fail suppressed by in_flight, hid_already & hid_ok reach cap #3.
+        # After cooldown (+1200s total): hid_fail stays in_flight, hid_already stays held (unresolved_unknown), hid_ok reaches cap #3.
         clock.advance(900)
         scan_reopen_due = coordinator2.scan_once()
         self.assertTrue(scan_reopen_due["ok"], scan_reopen_due)
         self.assertTrue(scan_reopen_due["scanned"])
         self.assertFalse(scan_reopen_due["decisions"][hid_fail]["admitted"])
         self.assertEqual(scan_reopen_due["decisions"][hid_fail]["reason"], "in_flight")
+        self.assertFalse(scan_reopen_due["decisions"][hid_already]["admitted"])
+        self.assertEqual(
+            scan_reopen_due["decisions"][hid_already]["reason"],
+            "unresolved_unknown",
+        )
         self.assertFalse(scan_reopen_due["decisions"][hid_acked]["admitted"])
         self.assertEqual(scan_reopen_due["decisions"][hid_acked]["reason"], "acked")
         self.assertEqual(
             {item["handoff_id"] for item in scan_reopen_due["admitted"]},
-            {hid_already, hid_ok},
+            {hid_ok},
         )
         self.assertEqual(len(store2.list_attempts(hid_fail)), 2)
-        self.assertEqual(len(store2.list_attempts(hid_already)), 3)
+        self.assertEqual(len(store2.list_attempts(hid_already)), 2)
         self.assertEqual(len(store2.list_attempts(hid_ok)), 3)
 
     def test_10_scan_once_validates_bound_scope_before_writes_against_valid_control(
@@ -1553,25 +1497,23 @@ class H1OfflineIntegrationTests(unittest.TestCase):
                 personas=(SYN_PERSONA,),
             )
 
-        grants = frozenset({handoff.GRANT_HANDOFF_SEND, handoff.GRANT_REMINDER_SCAN})
         ctx_default = self._make_principal(
-            SYN_OWNER, board_id=default_board, task_id=default_task, grants=grants
+            SYN_OWNER, board_id=default_board, task_id=default_task
         )
         ctx_malformed = self._make_principal(
-            SYN_OWNER, board_id=SYN_BOARD, task_id=malformed_task, grants=grants
+            SYN_OWNER, board_id=SYN_BOARD, task_id=malformed_task
         )
         ctx_upper = self._make_principal(
-            SYN_OWNER, board_id=upper_board, task_id=upper_task, grants=grants
+            SYN_OWNER, board_id=upper_board, task_id=upper_task
         )
         ctx_valid = self._make_principal(
-            SYN_OWNER, board_id=SYN_BOARD, task_id=valid_task, grants=grants
+            SYN_OWNER, board_id=SYN_BOARD, task_id=valid_task
         )
         ctx_zero_run = self._make_principal(
             SYN_OWNER,
             board_id=SYN_BOARD,
             task_id=valid_task,
             manual_run_id=0,
-            grants=grants,
         )
 
         # Seed genuinely due unacknowledged handoffs on every scope so writes would occur if unguarded.
@@ -1590,6 +1532,20 @@ class H1OfflineIntegrationTests(unittest.TestCase):
                 },
             )
             assert res.notification.admitted and res.notification.attempt_id is not None
+            assert res.notification.attempt_number is not None
+            store.record_producer_attempt_outcome(
+                board_id=pctx.scope.board_id,
+                tenant_id=pctx.scope.tenant_id,
+                task_id=pctx.scope.task_id,
+                manual_run_id=pctx.scope.manual_run_id,
+                handoff_id=res.handoff_id,
+                attempt_id=res.notification.attempt_id,
+                attempt_number=res.notification.attempt_number,
+                outcome="failed",
+                proven_non_send=True,
+                recorded_at=clock.now(),
+                detail=watchdog.ROUTE_UNAVAILABLE_DETAIL,
+            )
             svc.record_attempt_result(
                 pctx,
                 handoff_id=res.handoff_id,

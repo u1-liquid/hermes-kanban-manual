@@ -949,7 +949,6 @@ class HostStoreTests(unittest.TestCase):
                 task_id="t_4a1b2c01",
                 manual_run_id=242,
             ),
-            grants=frozenset({handoff.GRANT_PROGRESS_WRITE}),
         )
 
         errors: list[BaseException] = []

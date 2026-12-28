@@ -5,13 +5,13 @@ Covers:
   * principal_id = owner captured at register, only while scope_ok holds
   * env-pin-free: never current_profile_name, never HERMES_PROFILE_NAME / HERMES_PROFILE
   * 'custom' rejected
-  * grants: card assignee == owner -> {handoff:send, task:progress, task:heartbeat};
-    owner in h1_recipients -> {handoff:ack}; persona_id is None
+  * principal_id = owner and persona_id is None with no plugin-owned grants or allowlist
+    (task-owner integrity and activity_tools opt-in remain distinct from host permissions)
   * tenant_required for null tenant (both direct resolver and H1Coordinator tool call)
 - Policy loader: test_policy_absent_keeps_unqualified_binding
   * reads via real ctx.get_config("policy") in isolated homes, only while scope_ok (2) holds
   * version == 2, unique (board, tenant), 'default' never a board, non-null tenant when
-    activity_tools or H1 is used, h1_recipients are named, self_delivery.origin validation
+    activity_tools is enabled, h1_recipients retired, self_delivery.origin validation
   * absent or invalid policy keeps unqualified_binding on all H1/activity tools
   * retired keys (scanner, scanner_peer, routes, assignees, runner.enabled, any A2A key) not honoured
 - Scope checks 1-5: test_scope_requires_owner_served_and_ambient_owner
@@ -336,15 +336,12 @@ class HostPolicyTests(unittest.TestCase):
         *,
         board: str = "personal",
         tenant: str | None = "personal",
-        h1_recipients: list[str] | None = None,
         activity_tools: bool = True,
         origin_platform: str | None = "slack",
         origin_chat_id: str | None = "C01TEST",
         origin_profile: str | None = None,
     ) -> str:
-        recips = ["recv_b"] if h1_recipients is None else h1_recipients
         tenant_yaml = "null" if tenant is None else tenant
-        recips_yaml = "[" + ", ".join(recips) + "]"
         lines = [
             "plugins:",
             "  entries:",
@@ -355,7 +352,6 @@ class HostPolicyTests(unittest.TestCase):
             "          boards:",
             f"            - board: {board}",
             f"              tenant: {tenant_yaml}",
-            f"              h1_recipients: {recips_yaml}",
             f"              activity_tools: {'true' if activity_tools else 'false'}",
         ]
         if origin_platform is not None and origin_chat_id is not None:
@@ -368,24 +364,24 @@ class HostPolicyTests(unittest.TestCase):
         return "\n".join(lines) + "\n"
 
     def test_principal_from_profile_home_not_env_pin(self) -> None:
-        """Principal comes from profile home (owner), never env pins or current_profile_name; custom rejected; grants and tenant_required verified."""
+        """Principal comes from profile home (owner), never env pins or current_profile_name; custom rejected; no plugin grants; tenant_required and task-owner/activity_tools integrity verified."""
         hp = _import_host_policy()
         handoff = _import_handoff()
         wd = _import_watchdog()
 
         self._publish_gateway_host()
-        self._create_profile("default", self._valid_policy_yaml(h1_recipients=["recv_b"]))
+        self._create_profile("default", self._valid_policy_yaml())
         worker_home = self._create_profile(
             "worker_a",
-            self._valid_policy_yaml(h1_recipients=["recv_b"], origin_profile="worker_a"),
+            self._valid_policy_yaml(origin_profile="worker_a"),
         )
         recv_home = self._create_profile(
             "recv_b",
-            self._valid_policy_yaml(h1_recipients=["recv_b"], origin_profile="recv_b"),
+            self._valid_policy_yaml(origin_profile="recv_b"),
         )
         other_home = self._create_profile(
             "other_p",
-            self._valid_policy_yaml(h1_recipients=["recv_b"], origin_profile="other_p"),
+            self._valid_policy_yaml(origin_profile="other_p"),
         )
         self._write_gateway_state(["default", "worker_a", "recv_b", "other_p"])
 
@@ -446,7 +442,7 @@ class HostPolicyTests(unittest.TestCase):
                 self.assertEqual(res_def.principal.principal_id, "default")
                 self.assertIsNone(res_def.principal.persona_id)
 
-            # Named profile worker_a (assignee == owner) -> {handoff:send, task:progress, task:heartbeat}.
+            # Named profile worker_a resolves owner identity without plugin grants.
             with self._profile_scope(worker_home):
                 res_w = hp.resolve_principal_for(
                     scope_worker,
@@ -460,22 +456,13 @@ class HostPolicyTests(unittest.TestCase):
                 assert res_w.principal is not None
                 self.assertEqual(res_w.principal.principal_id, "worker_a")
                 self.assertIsNone(res_w.principal.persona_id)
-                self.assertEqual(
-                    res_w.principal.grants,
-                    frozenset(
-                        {
-                            handoff.GRANT_HANDOFF_SEND,
-                            handoff.GRANT_PROGRESS_WRITE,
-                            handoff.GRANT_HEARTBEAT_WRITE,
-                        }
-                    ),
-                )
+                self.assertFalse(hasattr(res_w.principal, "grants"))
                 self.assertEqual(res_w.principal.scope.board_id, "personal")
                 self.assertEqual(res_w.principal.scope.tenant_id, "personal")
                 self.assertEqual(res_w.principal.scope.task_id, "t_4a1b2c01")
                 self.assertEqual(res_w.principal.scope.manual_run_id, 242)
 
-        # 2. Recipient profile (owner in h1_recipients, not assignee) -> {handoff:ack} only.
+        # 2. Non-assignee profile resolves its own owner identity without plugin allowlist or grants.
         with self._profile_scope(recv_home):
             res_r = hp.resolve_principal_for(
                 scope_recv,
@@ -489,21 +476,41 @@ class HostPolicyTests(unittest.TestCase):
             assert res_r.principal is not None
             self.assertEqual(res_r.principal.principal_id, "recv_b")
             self.assertIsNone(res_r.principal.persona_id)
-            self.assertEqual(res_r.principal.grants, frozenset({handoff.GRANT_HANDOFF_ACK}))
+            self.assertFalse(hasattr(res_r.principal, "grants"))
 
-        # 3. Profile that is neither assignee nor in h1_recipients -> refused (no grants).
+        # 3. Non-assignee profile attempting owner-only kanban_progress is still rejected by task-owner integrity.
         with self._profile_scope(other_home):
-            res_o = hp.resolve_principal_for(
-                scope_other,
-                pol_other.policy,
-                board="personal",
-                task_id="t_4a1b2c01",
-                run_id=242,
-                snapshot_revalidator=lambda b, t, tid: snap_worker,
-            )
-            self.assertFalse(res_o.ok)
-            self.assertIsNone(res_o.principal)
-            self.assertEqual(res_o.code, "unqualified_binding")
+            db_other = self._root / "act_other.db"
+            with handoff.SQLiteHandoffStore(db_other) as store_o:
+                store_o.seed_task(
+                    board_id="personal",
+                    tenant_id="personal",
+                    task_id="t_4a1b2c01",
+                    current_manual_run_id=242,
+                    owner_id="worker_a",
+                    status="running",
+                    claim_token="manual:worker_a",
+                )
+                svc_o = handoff.OfflineHandoffService(store_o, handoff.SyntheticClock(1_700_000_100))
+                rt_o = hp.build_host_h1_runtime(
+                    scope_other,
+                    service=svc_o,
+                    snapshot_revalidator=lambda b, t, tid: snap_worker,
+                )
+                self.assertIsNotNone(rt_o)
+                tool_ctx_o = _FakeToolContext()
+                wd.register_h1_tools(tool_ctx_o, offline_runtime=rt_o, register_unload=False)
+                out_o = tool_ctx_o.call(
+                    "kanban_progress",
+                    {
+                        "board": "personal",
+                        "task_id": "t_4a1b2c01",
+                        "run_id": 242,
+                        "evidence": "non-owner write",
+                    },
+                )
+                self.assertFalse(out_o["ok"])
+                self.assertEqual(out_o["code"], "unauthorized")
 
         # 4. Run mismatch or closed run -> refused.
         snap_closed = self._make_snapshot(
@@ -695,7 +702,6 @@ class HostPolicyTests(unittest.TestCase):
             self._valid_policy_yaml(
                 board="personal",
                 tenant="personal",
-                h1_recipients=["recv_b", "default"],
                 activity_tools=True,
                 origin_platform="slack",
                 origin_chat_id="C09TEST",
@@ -712,7 +718,7 @@ class HostPolicyTests(unittest.TestCase):
             bpol = res_ok.policy.find_board_entry("personal", "personal")
             self.assertIsNotNone(bpol)
             assert bpol is not None
-            self.assertEqual(bpol.h1_recipients, ("recv_b", "default"))
+            self.assertFalse(hasattr(bpol, "h1_recipients"))
             self.assertTrue(bpol.activity_tools)
             self.assertIsNotNone(res_ok.policy.self_delivery)
             assert res_ok.policy.self_delivery is not None
@@ -731,13 +737,12 @@ class HostPolicyTests(unittest.TestCase):
             assert res_match.policy is not None and res_match.policy.self_delivery is not None
             self.assertEqual(res_match.policy.self_delivery.profile, "orch")
 
-        # Stale-only board (activity_tools: false, h1_recipients: []) may have null tenant, and self_delivery may be absent.
+        # Stale-only board (activity_tools: false) may have null tenant, and self_delivery may be absent.
         self._write_yaml(
             orch_home,
             self._valid_policy_yaml(
                 board="staleonly",
                 tenant=None,
-                h1_recipients=[],
                 activity_tools=False,
                 origin_platform=None,
                 origin_chat_id=None,
@@ -794,23 +799,7 @@ class HostPolicyTests(unittest.TestCase):
             ),
             (
                 "null_tenant_with_activity_tools",
-                self._valid_policy_yaml(tenant=None, h1_recipients=[], activity_tools=True),
-            ),
-            (
-                "null_tenant_with_h1_recipients",
-                self._valid_policy_yaml(tenant=None, h1_recipients=["recv_b"], activity_tools=False),
-            ),
-            (
-                "h1_recipient_wildcard",
-                self._valid_policy_yaml(h1_recipients=['"*"']),
-            ),
-            (
-                "h1_recipient_custom",
-                self._valid_policy_yaml(h1_recipients=["custom"]),
-            ),
-            (
-                "h1_recipient_empty",
-                self._valid_policy_yaml(h1_recipients=['""']),
+                self._valid_policy_yaml(tenant=None, activity_tools=True),
             ),
             (
                 "self_delivery_origin_not_mapping",
@@ -873,6 +862,12 @@ class HostPolicyTests(unittest.TestCase):
                 "plugins:\n  entries:\n    hermes-kanban-manual:\n      settings:\n        policy:\n"
                 "          version: 2\n          boards:\n"
                 "            - board: personal\n              tenant: personal\n              a2a_peer: orch\n",
+            ),
+            (
+                "retired_h1_recipients_board",
+                "plugins:\n  entries:\n    hermes-kanban-manual:\n      settings:\n        policy:\n"
+                "          version: 2\n          boards:\n"
+                "            - board: personal\n              tenant: personal\n              h1_recipients: [recv_b]\n",
             ),
         ]
 

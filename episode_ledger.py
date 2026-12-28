@@ -816,6 +816,104 @@ def read_diagnostics(
         )
 
 
+def _bootstrap_schema_in_cursor(cur: sqlite3.Cursor) -> None:
+    cur.execute(
+        """
+        CREATE TABLE ledger_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE ledger_control (
+            singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+            disabled INTEGER NOT NULL CHECK (disabled IN (0, 1)),
+            disabled_reason TEXT,
+            disabled_at REAL,
+            repaired_by TEXT,
+            repaired_note TEXT,
+            repaired_at REAL,
+            updated_at REAL NOT NULL
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE shards (
+            shard_id TEXT PRIMARY KEY,
+            state TEXT NOT NULL CHECK (state IN ('active', 'quiescing', 'quiesced')),
+            scanner_id TEXT,
+            generation INTEGER NOT NULL CHECK (generation >= 1),
+            lease_expires_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE episodes (
+            episode_key TEXT PRIMARY KEY,
+            shard_id TEXT NOT NULL,
+            board_identity TEXT NOT NULL,
+            tenant TEXT,
+            task_id TEXT NOT NULL,
+            run_id INTEGER NOT NULL,
+            run_started_at INTEGER NOT NULL,
+            owner TEXT NOT NULL,
+            last_novel_progress_comment_id INTEGER NOT NULL,
+            state TEXT NOT NULL CHECK (
+                state IN (
+                    'pending',
+                    'sending',
+                    'accepted',
+                    'retry_wait',
+                    'latched',
+                    'unknown',
+                    'deferred_disabled',
+                    'reconciled_suppressed'
+                )
+            ),
+            scanner_id TEXT,
+            scanner_generation INTEGER,
+            reservation_token TEXT,
+            reserved_at REAL,
+            pending_lease_expires_at REAL,
+            send_nonce TEXT UNIQUE,
+            sending_committed_at REAL,
+            receipt_id TEXT,
+            outcome_reason TEXT,
+            retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+            next_retry_at REAL,
+            backoff_intervals INTEGER,
+            unresolved_since_ts REAL,
+            last_stalled_scan_ts REAL,
+            stalled_scans_since_unresolved INTEGER NOT NULL DEFAULT 0
+                CHECK (stalled_scans_since_unresolved >= 0),
+            reconciled_by TEXT,
+            reconciled_note TEXT,
+            resolved_at REAL,
+            updated_at REAL NOT NULL
+        )
+        """
+    )
+    cur.execute(
+        "CREATE INDEX idx_episodes_shard_state ON episodes (shard_id, state)"
+    )
+    cur.execute(
+        "INSERT INTO ledger_meta (key, value) VALUES ('schema_version', ?)",
+        (str(SCHEMA_VERSION),),
+    )
+    cur.execute(
+        """
+        INSERT INTO ledger_control (singleton_id, disabled, updated_at)
+        VALUES (1, 0, 0.0)
+        """
+    )
+    _verify_schema_and_control(cur)
+
+
 class EpisodeLedger:
     """Durable offline episode deduplication and fencing ledger over a caller-owned SQLite connection."""
 
@@ -863,101 +961,7 @@ class EpisodeLedger:
                 cur.execute("DELETE FROM ledger_control WHERE singleton_id = 0")
                 return
 
-            cur.execute(
-                """
-                CREATE TABLE ledger_meta (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE ledger_control (
-                    singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
-                    disabled INTEGER NOT NULL CHECK (disabled IN (0, 1)),
-                    disabled_reason TEXT,
-                    disabled_at REAL,
-                    repaired_by TEXT,
-                    repaired_note TEXT,
-                    repaired_at REAL,
-                    updated_at REAL NOT NULL
-                )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE shards (
-                    shard_id TEXT PRIMARY KEY,
-                    state TEXT NOT NULL CHECK (state IN ('active', 'quiescing', 'quiesced')),
-                    scanner_id TEXT,
-                    generation INTEGER NOT NULL CHECK (generation >= 1),
-                    lease_expires_at REAL NOT NULL,
-                    updated_at REAL NOT NULL
-                )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE episodes (
-                    episode_key TEXT PRIMARY KEY,
-                    shard_id TEXT NOT NULL,
-                    board_identity TEXT NOT NULL,
-                    tenant TEXT,
-                    task_id TEXT NOT NULL,
-                    run_id INTEGER NOT NULL,
-                    run_started_at INTEGER NOT NULL,
-                    owner TEXT NOT NULL,
-                    last_novel_progress_comment_id INTEGER NOT NULL,
-                    state TEXT NOT NULL CHECK (
-                        state IN (
-                            'pending',
-                            'sending',
-                            'accepted',
-                            'retry_wait',
-                            'latched',
-                            'unknown',
-                            'deferred_disabled',
-                            'reconciled_suppressed'
-                        )
-                    ),
-                    scanner_id TEXT,
-                    scanner_generation INTEGER,
-                    reservation_token TEXT,
-                    reserved_at REAL,
-                    pending_lease_expires_at REAL,
-                    send_nonce TEXT UNIQUE,
-                    sending_committed_at REAL,
-                    receipt_id TEXT,
-                    outcome_reason TEXT,
-                    retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
-                    next_retry_at REAL,
-                    backoff_intervals INTEGER,
-                    unresolved_since_ts REAL,
-                    last_stalled_scan_ts REAL,
-                    stalled_scans_since_unresolved INTEGER NOT NULL DEFAULT 0
-                        CHECK (stalled_scans_since_unresolved >= 0),
-                    reconciled_by TEXT,
-                    reconciled_note TEXT,
-                    resolved_at REAL,
-                    updated_at REAL NOT NULL
-                )
-                """
-            )
-            cur.execute(
-                "CREATE INDEX idx_episodes_shard_state ON episodes (shard_id, state)"
-            )
-            cur.execute(
-                "INSERT INTO ledger_meta (key, value) VALUES ('schema_version', ?)",
-                (str(SCHEMA_VERSION),),
-            )
-            cur.execute(
-                """
-                INSERT INTO ledger_control (singleton_id, disabled, updated_at)
-                VALUES (1, 0, 0.0)
-                """
-            )
-            _verify_schema_and_control(cur)
+            _bootstrap_schema_in_cursor(cur)
 
     def acquire_scanner(
         self,

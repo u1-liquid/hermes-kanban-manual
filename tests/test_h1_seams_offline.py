@@ -249,21 +249,10 @@ class H1SeamsOfflineTests(unittest.TestCase):
         )
         return conn, ledger
 
-    def _owner_grants(self) -> frozenset[str]:
-        return frozenset(
-            {
-                handoff.GRANT_HANDOFF_SEND,
-                handoff.GRANT_REMINDER_SCAN,
-                handoff.GRANT_PROGRESS_WRITE,
-                handoff.GRANT_HEARTBEAT_WRITE,
-            }
-        )
-
     def _ctx(
         self,
         principal_id: str,
         *,
-        grants: frozenset[str],
         board_id: str = BOARD_MAIN,
         tenant_id: str = TENANT_MAIN,
         task_id: str = TASK_1,
@@ -277,7 +266,6 @@ class H1SeamsOfflineTests(unittest.TestCase):
                 task_id=task_id,
                 manual_run_id=manual_run_id,
             ),
-            grants=grants,
         )
 
     def _payload(self, request_id: str, recipient_id: str) -> handoff.HandoffPayload:
@@ -360,7 +348,7 @@ class H1SeamsOfflineTests(unittest.TestCase):
             eligible_recipients=(RECIP_A,),
         )
         svc = handoff.OfflineHandoffService(store, clock)
-        owner_ctx = self._ctx(OWNER_A, grants=self._owner_grants(), manual_run_id=10)
+        owner_ctx = self._ctx(OWNER_A, manual_run_id=10)
         h1 = svc.create_handoff(owner_ctx, self._payload(request_id, RECIP_A))
         assert h1.notification.attempt_id is not None
         svc.record_attempt_result(
@@ -413,15 +401,13 @@ class H1SeamsOfflineTests(unittest.TestCase):
 
         # Validation parity with seed_task (raises ValidationError before mutating).
         with self.assertRaises(handoff.ValidationError):
-            store.sync_task_state("", TENANT_MAIN, TASK_1, 10, OWNER_A, "running", None, None, (RECIP_A,))
+            store.sync_task_state("", TENANT_MAIN, TASK_1, 10, OWNER_A, "running", None, None)
         with self.assertRaises(handoff.ValidationError):
-            store.sync_task_state(BOARD_MAIN, TENANT_MAIN, TASK_1, 0, OWNER_A, "running", None, None, (RECIP_A,))
+            store.sync_task_state(BOARD_MAIN, TENANT_MAIN, TASK_1, 0, OWNER_A, "running", None, None)
         with self.assertRaises(handoff.ValidationError):
-            store.sync_task_state(BOARD_MAIN, TENANT_MAIN, TASK_1, 10, "self", "running", None, None, (RECIP_A,))
+            store.sync_task_state(BOARD_MAIN, TENANT_MAIN, TASK_1, 10, "self", "running", None, None)
         with self.assertRaises(handoff.ValidationError):
-            store.sync_task_state(BOARD_MAIN, TENANT_MAIN, TASK_1, 10, OWNER_A, "running", None, None, RECIP_A)  # type: ignore[arg-type]
-        with self.assertRaises(handoff.ValidationError):
-            store.sync_task_state(BOARD_MAIN, TENANT_MAIN, TASK_1, 10, OWNER_A, "running", None, None, ("persona:bad",))
+            store.sync_task_state(BOARD_MAIN, TENANT_MAIN, TASK_1, 10, "persona:bad", "running", None, None)
 
         # Initial insert (positional call matching contract signature).
         store.sync_task_state(
@@ -433,7 +419,6 @@ class H1SeamsOfflineTests(unittest.TestCase):
             "running",
             "claim-10",
             None,
-            (RECIP_A,),
         )
         snap0 = store.get_task_snapshot(board_id=BOARD_MAIN, tenant_id=TENANT_MAIN, task_id=TASK_1)
         self.assertEqual(snap0.current_manual_run_id, 10)
@@ -445,10 +430,10 @@ class H1SeamsOfflineTests(unittest.TestCase):
         self.assertIsNone(snap0.last_progress_at)
         self.assertIsNone(snap0.last_manual_heartbeat_at)
         self.assertEqual(snap0.manual_heartbeat_count, 0)
-        self.assertEqual(self._query_principals(db_path), {RECIP_A: (0, 1)})
+        self.assertEqual(self._query_principals(db_path), {})
 
         # Record progress and manual heartbeat on run 10.
-        ctx = self._ctx(OWNER_A, grants=self._owner_grants(), manual_run_id=10)
+        ctx = self._ctx(OWNER_A, manual_run_id=10)
         t_prog = clock.advance(120)
         prog = svc.record_progress(ctx, evidence="step-one-complete")
         self.assertTrue(prog.advanced)
@@ -470,7 +455,6 @@ class H1SeamsOfflineTests(unittest.TestCase):
             status="in_progress",
             claim_token="claim-10-refreshed",
             hold_reason="waiting-approval",
-            h1_recipients=(RECIP_A, RECIP_B),
         )
         snap1 = store.get_task_snapshot(board_id=BOARD_MAIN, tenant_id=TENANT_MAIN, task_id=TASK_1)
         self.assertEqual(snap1.current_manual_run_id, 10)
@@ -482,7 +466,7 @@ class H1SeamsOfflineTests(unittest.TestCase):
         self.assertEqual(snap1.last_progress_at, t_prog)
         self.assertEqual(snap1.last_manual_heartbeat_at, t_hb)
         self.assertEqual(snap1.manual_heartbeat_count, 1)
-        self.assertEqual(self._query_principals(db_path), {RECIP_A: (0, 1), RECIP_B: (0, 1)})
+        self.assertEqual(self._query_principals(db_path), {})
 
     def test_sync_task_state_run_change_resets_per_run_fields_keeps_seq_monotonic(self) -> None:
         """Run change resets last_progress_at/last_manual_heartbeat_at/manual_heartbeat_count; progress_seq never decreases."""
@@ -491,9 +475,9 @@ class H1SeamsOfflineTests(unittest.TestCase):
         svc = handoff.OfflineHandoffService(store, clock)
 
         store.sync_task_state(
-            BOARD_MAIN, TENANT_MAIN, TASK_1, 10, OWNER_A, "running", "claim-10", None, (RECIP_A,)
+            BOARD_MAIN, TENANT_MAIN, TASK_1, 10, OWNER_A, "running", "claim-10", None
         )
-        ctx_run10 = self._ctx(OWNER_A, grants=self._owner_grants(), manual_run_id=10)
+        ctx_run10 = self._ctx(OWNER_A, manual_run_id=10)
         svc.record_progress(ctx_run10, evidence="run10-step-1")
         clock.advance(30)
         svc.record_progress(ctx_run10, evidence="run10-step-2")
@@ -522,7 +506,7 @@ class H1SeamsOfflineTests(unittest.TestCase):
 
         # Switch to run 11.
         store.sync_task_state(
-            BOARD_MAIN, TENANT_MAIN, TASK_1, 11, OWNER_A, "running", "claim-11", None, (RECIP_A,)
+            BOARD_MAIN, TENANT_MAIN, TASK_1, 11, OWNER_A, "running", "claim-11", None
         )
         after = store.get_task_snapshot(board_id=BOARD_MAIN, tenant_id=TENANT_MAIN, task_id=TASK_1)
         self.assertEqual(after.current_manual_run_id, 11)
@@ -532,7 +516,7 @@ class H1SeamsOfflineTests(unittest.TestCase):
         self.assertEqual(after.progress_seq, 2)
 
         # New run progress increments monotonically from 2 -> 3; heartbeat restarts at 1.
-        ctx_run11 = self._ctx(OWNER_A, grants=self._owner_grants(), manual_run_id=11)
+        ctx_run11 = self._ctx(OWNER_A, manual_run_id=11)
         t_new_prog = clock.advance(60)
         prog_new = svc.record_progress(ctx_run11, evidence="run11-step-1")
         self.assertEqual(prog_new.progress_seq, 3)
@@ -550,13 +534,13 @@ class H1SeamsOfflineTests(unittest.TestCase):
             svc.scan_reminders(ctx_run10)
 
     def test_sync_task_state_replaces_principals_atomically(self) -> None:
-        """Replaces non-persona principals atomically (persona untouched), idempotent, single-transaction."""
+        """sync_task_state preserves legacy task_principals rows (no allowlist/revocation or destructive cleanup) and stays idempotent."""
         db_path = self._path("a1_principals.sqlite3")
         store = self._open_store("a1_principals.sqlite3")
         clock = handoff.SyntheticClock(BASE_TS)
         svc = handoff.OfflineHandoffService(store, clock)
 
-        # Start with seed_task so a persona row exists alongside eligible recipients.
+        # Start with seed_task so legacy task_principals rows (persona + legacy recipients) exist.
         store.seed_task(
             board_id=BOARD_MAIN,
             tenant_id=TENANT_MAIN,
@@ -569,7 +553,7 @@ class H1SeamsOfflineTests(unittest.TestCase):
             eligible_recipients=(RECIP_A, RECIP_B),
             personas=(PERSONA_1,),
         )
-        owner_ctx = self._ctx(OWNER_A, grants=self._owner_grants(), manual_run_id=10)
+        owner_ctx = self._ctx(OWNER_A, manual_run_id=10)
         h_a = svc.create_handoff(owner_ctx, self._payload("req-a", RECIP_A))
         h_b = svc.create_handoff(owner_ctx, self._payload("req-b", RECIP_B))
         assert h_a.notification.attempt_id is not None
@@ -589,7 +573,7 @@ class H1SeamsOfflineTests(unittest.TestCase):
             detail="initial",
         )
 
-        # Replace recipients: remove RECIP_A, keep RECIP_B, add RECIP_C; persona untouched.
+        # sync_task_state leaves legacy task_principals rows untouched (no destructive cleanup).
         store.sync_task_state(
             BOARD_MAIN,
             TENANT_MAIN,
@@ -599,27 +583,25 @@ class H1SeamsOfflineTests(unittest.TestCase):
             "running",
             "claim-10",
             None,
-            (RECIP_B, RECIP_C),
         )
         self.assertEqual(
             self._query_principals(db_path),
             {
                 PERSONA_1: (1, 0),
+                RECIP_A: (0, 1),
                 RECIP_B: (0, 1),
-                RECIP_C: (0, 1),
             },
         )
 
-        # Admission observes removed RECIP_A as recipient_ineligible and kept RECIP_B admitted.
+        # Without plugin allowlist, both RECIP_A and RECIP_B reminders are admitted, and RECIP_C can also receive handoffs.
         clock.advance(1200)
         scan = svc.scan_reminders(owner_ctx)
         self.assertTrue(scan.scanned)
-        self.assertFalse(scan.decisions[h_a.handoff_id].admitted)
-        self.assertEqual(scan.decisions[h_a.handoff_id].reason, "recipient_ineligible")
+        self.assertTrue(scan.decisions[h_a.handoff_id].admitted)
+        self.assertEqual(scan.decisions[h_a.handoff_id].reason, "reminder_admitted")
         self.assertTrue(scan.decisions[h_b.handoff_id].admitted)
         self.assertEqual(scan.decisions[h_b.handoff_id].reason, "reminder_admitted")
 
-        # Newly added RECIP_C is admitted.
         h_c = svc.create_handoff(owner_ctx, self._payload("req-c", RECIP_C))
         self.assertTrue(h_c.persisted)
         self.assertTrue(h_c.notification.admitted)
@@ -636,56 +618,8 @@ class H1SeamsOfflineTests(unittest.TestCase):
             "running",
             "claim-10",
             None,
-            (RECIP_B, RECIP_C),
         )
         self.assertEqual(store._conn.total_changes, changes_before)
-
-        # One-transaction atomicity: injected failure during task_principals update
-        # rolls back BOTH the task_state change and the task_principals change.
-        with store._lock:
-            store._conn.execute(
-                """
-                CREATE TEMP TRIGGER _fail_principals_insert
-                BEFORE INSERT ON task_principals
-                BEGIN
-                    SELECT RAISE(ABORT, 'injected_after_task_state_upsert');
-                END
-                """
-            )
-        try:
-            with self.assertRaises(sqlite3.DatabaseError):
-                store.sync_task_state(
-                    BOARD_MAIN,
-                    TENANT_MAIN,
-                    TASK_1,
-                    12,
-                    OWNER_B,
-                    "in_progress",
-                    "claim-12",
-                    "temp-hold",
-                    (RECIP_A,),
-                )
-        finally:
-            with store._lock:
-                store._conn.execute("DROP TRIGGER IF EXISTS _fail_principals_insert")
-
-        # Neither task_state nor task_principals changed.
-        snap_after_abort = store.get_task_snapshot(
-            board_id=BOARD_MAIN, tenant_id=TENANT_MAIN, task_id=TASK_1
-        )
-        self.assertEqual(snap_after_abort.current_manual_run_id, 10)
-        self.assertEqual(snap_after_abort.owner_id, OWNER_A)
-        self.assertEqual(snap_after_abort.status, "running")
-        self.assertEqual(snap_after_abort.claim_token, "claim-10")
-        self.assertIsNone(snap_after_abort.hold_reason)
-        self.assertEqual(
-            self._query_principals(db_path),
-            {
-                PERSONA_1: (1, 0),
-                RECIP_B: (0, 1),
-                RECIP_C: (0, 1),
-            },
-        )
 
     def test_sync_task_state_owner_change_yields_owner_mismatch_for_old_owner(self) -> None:
         """Owner change via sync_task_state yields owner_mismatch at admission for old owner's handoff."""
@@ -694,9 +628,9 @@ class H1SeamsOfflineTests(unittest.TestCase):
         svc = handoff.OfflineHandoffService(store, clock)
 
         store.sync_task_state(
-            BOARD_MAIN, TENANT_MAIN, TASK_1, 10, OWNER_A, "running", "claim-10", None, (RECIP_A,)
+            BOARD_MAIN, TENANT_MAIN, TASK_1, 10, OWNER_A, "running", "claim-10", None
         )
-        old_ctx = self._ctx(OWNER_A, grants=self._owner_grants(), manual_run_id=10)
+        old_ctx = self._ctx(OWNER_A, manual_run_id=10)
         created = svc.create_handoff(old_ctx, self._payload("req-owner-a", RECIP_A))
         assert created.notification.attempt_id is not None
         svc.record_attempt_result(
@@ -709,7 +643,7 @@ class H1SeamsOfflineTests(unittest.TestCase):
 
         # Transfer ownership to OWNER_B via sync_task_state.
         store.sync_task_state(
-            BOARD_MAIN, TENANT_MAIN, TASK_1, 10, OWNER_B, "running", "claim-10b", None, (RECIP_A,)
+            BOARD_MAIN, TENANT_MAIN, TASK_1, 10, OWNER_B, "running", "claim-10b", None
         )
         now = clock.advance(1200)
 
@@ -748,7 +682,7 @@ class H1SeamsOfflineTests(unittest.TestCase):
         with self.assertRaises(handoff.AuthorizationError):
             svc.scan_reminders(old_ctx)
 
-        new_ctx = self._ctx(OWNER_B, grants=self._owner_grants(), manual_run_id=10)
+        new_ctx = self._ctx(OWNER_B, manual_run_id=10)
         new_scan = svc.scan_reminders(new_ctx)
         self.assertTrue(new_scan.scanned)
         self.assertEqual(new_scan.admitted, ())
@@ -777,7 +711,7 @@ class H1SeamsOfflineTests(unittest.TestCase):
 
         # Create two handoffs on the same task to two different recipients.
         sender_svc = handoff.OfflineHandoffService(store, clock)
-        owner_ctx = self._ctx(OWNER_A, grants=self._owner_grants(), manual_run_id=10)
+        owner_ctx = self._ctx(OWNER_A, manual_run_id=10)
         h_a = sender_svc.create_handoff(owner_ctx, self._payload("req-rec-a", RECIP_A))
         h_b = sender_svc.create_handoff(owner_ctx, self._payload("req-rec-b", RECIP_B))
         assert h_a.notification.attempt_id is not None
@@ -799,9 +733,7 @@ class H1SeamsOfflineTests(unittest.TestCase):
 
         svc_a = handoff.OfflineHandoffService(store, clock, reminder_recipient=RECIP_A)
         svc_b = handoff.OfflineHandoffService(store, clock, reminder_recipient=RECIP_B)
-        scan_ctx = self._ctx(
-            OWNER_A, grants=frozenset({handoff.GRANT_REMINDER_SCAN}), manual_run_id=10
-        )
+        scan_ctx = self._ctx(OWNER_A, manual_run_id=10)
 
         # Advance past 900s cooldown.
         clock.advance(1200)
@@ -870,17 +802,11 @@ class H1SeamsOfflineTests(unittest.TestCase):
 
         # Ownership, stale-run, and persona checks at top of scan_reminders stay enforced.
         with self.assertRaises(handoff.AuthorizationError):
-            svc_a.scan_reminders(
-                self._ctx(OWNER_B, grants=frozenset({handoff.GRANT_REMINDER_SCAN}), manual_run_id=10)
-            )
+            svc_a.scan_reminders(self._ctx(OWNER_B, manual_run_id=10))
         with self.assertRaises(handoff.StaleRunError):
-            svc_a.scan_reminders(
-                self._ctx(OWNER_A, grants=frozenset({handoff.GRANT_REMINDER_SCAN}), manual_run_id=9)
-            )
+            svc_a.scan_reminders(self._ctx(OWNER_A, manual_run_id=9))
         with self.assertRaises(handoff.ValidationError):
-            svc_a.scan_reminders(
-                self._ctx(PERSONA_1, grants=frozenset({handoff.GRANT_REMINDER_SCAN}), manual_run_id=10)
-            )
+            svc_a.scan_reminders(self._ctx(PERSONA_1, manual_run_id=10))
 
         # Pre-existing sender_scan_state row is neither read nor modified by reminder_recipient mode.
         s1_scan_t = clock.now()
@@ -918,7 +844,7 @@ class H1SeamsOfflineTests(unittest.TestCase):
 
         svc1 = handoff.OfflineHandoffService(store1, clock1)
         svc2 = handoff.OfflineHandoffService(store2, clock2, reminder_recipient=None)
-        owner_ctx = self._ctx(OWNER_A, grants=self._owner_grants(), manual_run_id=10)
+        owner_ctx = self._ctx(OWNER_A, manual_run_id=10)
 
         for svc in (svc1, svc2):
             for req_id, recip in (("req-1", RECIP_A), ("req-2", RECIP_B)):
@@ -1036,7 +962,7 @@ class H1SeamsOfflineTests(unittest.TestCase):
             eligible_recipients=(RECIP_A,),
         )
         svc_err = handoff.OfflineHandoffService(store_err, clock_err)
-        owner_ctx = self._ctx(OWNER_A, grants=self._owner_grants(), manual_run_id=10)
+        owner_ctx = self._ctx(OWNER_A, manual_run_id=10)
         h_err = svc_err.create_handoff(owner_ctx, self._payload("req-a3-err", RECIP_A))
         assert h_err.notification.attempt_id is not None
         svc_err.record_attempt_result(
@@ -1142,10 +1068,10 @@ class H1SeamsOfflineTests(unittest.TestCase):
         self.assertEqual(dec_unk["delivery_status"], "unresolved_unknown")
         self.assertIs(dec_unk["delivered"], False)
         self.assertEqual(dec_unk["attempt_outcome"], "unknown")
-        self.assertEqual(dec_unk["attempt_detail"], "prior_attempt_unknown")
+        self.assertEqual(dec_unk["reason"], "unresolved_unknown")
         attempts_unk = store_unk.list_attempts(h_unk.handoff_id)
-        self.assertEqual(attempts_unk[-1].status, "unknown")
-        self.assertEqual(attempts_unk[-1].outcome_detail, "prior_attempt_unknown")
+        self.assertEqual(len(attempts_unk), 1)
+        self.assertEqual(attempts_unk[0].status, "unknown")
 
     # ------------------------------------------------------------------
     # H1Coordinator.scan_h1_once without ledger or runner.lock
@@ -1167,7 +1093,7 @@ class H1SeamsOfflineTests(unittest.TestCase):
             eligible_recipients=(RECIP_A,),
         )
         svc = handoff.OfflineHandoffService(store, clock)
-        owner_ctx = self._ctx(OWNER_A, grants=self._owner_grants(), manual_run_id=10)
+        owner_ctx = self._ctx(OWNER_A, manual_run_id=10)
         h1 = svc.create_handoff(owner_ctx, self._payload("req-a4-1", RECIP_A))
         assert h1.notification.attempt_id is not None
         svc.record_attempt_result(
@@ -1568,13 +1494,13 @@ class H1SeamsOfflineTests(unittest.TestCase):
                 self.assertEqual(store.list_attempts(h1.handoff_id), attempts_before)
 
     def test_sync_task_state_persona_conflict_leaves_tables_unchanged(self) -> None:
-        """Unprefixed persona registered via seed_task conflicts with h1_recipients -> ValidationError, tables unchanged."""
+        """Unprefixed persona registered via seed_task conflicts with owner_id -> ValidationError, tables unchanged."""
         db_path = self._path("r3f_persona_conflict.sqlite3")
         store = self._open_store("r3f_persona_conflict.sqlite3")
         unprefixed_persona = "syn-helper-alias"
         # Confirm _validate_principal_token accepts this unprefixed persona id.
         self.assertEqual(
-            handoff._validate_principal_token(unprefixed_persona, "h1_recipient"),
+            handoff._validate_principal_token(unprefixed_persona, "owner_id"),
             unprefixed_persona,
         )
 
@@ -1599,11 +1525,10 @@ class H1SeamsOfflineTests(unittest.TestCase):
                 TENANT_MAIN,
                 TASK_1,
                 11,
-                OWNER_B,
+                unprefixed_persona,
                 "in_progress",
                 "claim-11",
                 "conflict-hold",
-                (RECIP_B, unprefixed_persona),
             )
 
         self.assertEqual(self._query_task_state_rows(db_path), task_state_before)

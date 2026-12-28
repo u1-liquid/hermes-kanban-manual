@@ -219,16 +219,6 @@ class HostSeamsOfflineTests(unittest.TestCase):
         self._stores.append(store)
         return store
 
-    def _owner_grants(self) -> frozenset[str]:
-        return frozenset(
-            {
-                handoff.GRANT_HANDOFF_SEND,
-                handoff.GRANT_REMINDER_SCAN,
-                handoff.GRANT_PROGRESS_WRITE,
-                handoff.GRANT_HEARTBEAT_WRITE,
-            }
-        )
-
     def _make_principal(
         self,
         principal_id: str,
@@ -237,7 +227,6 @@ class HostSeamsOfflineTests(unittest.TestCase):
         tenant_id: str = TENANT_MAIN,
         task_id: str = TASK_1,
         manual_run_id: int = 242,
-        grants: frozenset[str],
     ) -> handoff.PrincipalContext:
         return handoff.PrincipalContext(
             principal_id=principal_id,
@@ -247,7 +236,6 @@ class HostSeamsOfflineTests(unittest.TestCase):
                 task_id=task_id,
                 manual_run_id=manual_run_id,
             ),
-            grants=grants,
         )
 
     def _route_resolver(self, routes: dict[str, tuple[str, str]]):
@@ -294,7 +282,7 @@ class HostSeamsOfflineTests(unittest.TestCase):
             eligible_recipients=(RECIPIENT_R,),
         )
         svc = handoff.OfflineHandoffService(store, clock)
-        owner_ctx = self._make_principal(OWNER_A, grants=self._owner_grants())
+        owner_ctx = self._make_principal(OWNER_A)
         created = svc.create_handoff(
             owner_ctx,
             handoff.HandoffPayload(
@@ -682,13 +670,12 @@ class HostSeamsOfflineTests(unittest.TestCase):
             eligible_recipients=(RECIPIENT_R,),
         )
         svc = handoff.OfflineHandoffService(store, clock)
-        ctx_t1 = self._make_principal(OWNER_A, task_id=TASK_1, manual_run_id=242, grants=self._owner_grants())
-        ctx_t2 = self._make_principal(OWNER_B, task_id=TASK_2, manual_run_id=243, grants=self._owner_grants())
+        ctx_t1 = self._make_principal(OWNER_A, task_id=TASK_1, manual_run_id=242)
+        ctx_t2 = self._make_principal(OWNER_B, task_id=TASK_2, manual_run_id=243)
         ctx_ack_t1 = self._make_principal(
             RECIPIENT_R,
             task_id=TASK_1,
             manual_run_id=242,
-            grants=frozenset({handoff.GRANT_HANDOFF_ACK}),
         )
 
         seen_scopes: list[tuple[str, str, int]] = []
@@ -810,7 +797,7 @@ class HostSeamsOfflineTests(unittest.TestCase):
             eligible_recipients=(RECIPIENT_R,),
         )
         svc = handoff.OfflineHandoffService(store, clock)
-        owner_ctx = self._make_principal(OWNER_A, grants=self._owner_grants())
+        owner_ctx = self._make_principal(OWNER_A)
 
         # Record progress at +500s so card is healthy at +1200s (700s quiet) when runtime is provided.
         clock.advance(500)
@@ -924,7 +911,7 @@ class HostSeamsOfflineTests(unittest.TestCase):
             eligible_recipients=(RECIPIENT_R,),
         )
         svc = handoff.OfflineHandoffService(store, clock)
-        owner_ctx = self._make_principal(OWNER_A, grants=self._owner_grants())
+        owner_ctx = self._make_principal(OWNER_A)
         svc.record_progress(owner_ctx, evidence="public eval progress")
         rt1 = watchdog.OfflineH1Runtime(service=svc, principal_resolver=lambda: owner_ctx)
         rt2 = watchdog.OfflineH1Runtime(service=svc, principal_resolver=lambda: owner_ctx)

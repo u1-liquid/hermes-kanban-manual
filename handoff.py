@@ -2,7 +2,7 @@
 
 Documented Offline Limits & Boundaries:
 - No real authentication: callers inject a synthetic trusted bound persistent
-  PrincipalContext (principal_id, scope, explicit grants) independent of payload.
+  PrincipalContext (principal_id, scope) independent of payload.
 - No host board schema changes: SQLiteHandoffStore operates only on a disposable
   synthetic SQLite fixture schema supplied by the caller (e.g. under TMPDIR).
 - No network, sockets, receiver/transport delivery, async, timers, sleep, or I/O:
@@ -30,7 +30,8 @@ import os
 import re
 import sqlite3
 import threading
-from typing import Iterable, Iterator, Mapping
+from typing import Callable, Iterable, Iterator, Mapping
+import unicodedata
 import weakref
 
 PROTOCOL_VERSION = 1
@@ -38,17 +39,6 @@ COMMENT_PREFIX = "H1/v1 "
 REPORT_KINDS = frozenset({"intermediate", "completed", "decision", "problem"})
 ATTEMPT_OUTCOMES = frozenset({"failed", "unknown", "delivered_unacked"})
 _IMMEDIATE_ROUTE_UNAVAILABLE_DETAIL = "route_unavailable"
-
-GRANT_HANDOFF_SEND = "handoff:send"
-GRANT_HANDOFF_ACK = "handoff:ack"
-GRANT_REMINDER_SCAN = "handoff:reminder_scan"
-GRANT_PROGRESS_WRITE = "task:progress"
-GRANT_HEARTBEAT_WRITE = "task:heartbeat"
-
-_OWNER_READ_GRANTS = frozenset({GRANT_HANDOFF_SEND, GRANT_REMINDER_SCAN})
-_READ_ELIGIBLE_GRANTS = frozenset(
-    {GRANT_HANDOFF_SEND, GRANT_REMINDER_SCAN, GRANT_HANDOFF_ACK}
-)
 
 MAX_TOTAL_ATTEMPTS = 3  # 1 immediate + at most 2 reminders
 MAX_REMINDERS = 2
@@ -63,6 +53,7 @@ MAX_ARTIFACT_LEN = 200
 MAX_PAYLOAD_BYTES = 4096
 
 _IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
+_RECIPIENT_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _ARTIFACT_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
 _URL_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://", re.IGNORECASE)
 _DANGEROUS_SCHEME_RE = re.compile(
@@ -191,7 +182,6 @@ class Scope:
 class PrincipalContext:
     principal_id: str
     scope: Scope
-    grants: frozenset[str]
     persona_id: str | None = None
 
 
@@ -422,8 +412,23 @@ def _validate_identifier(value: object, field_name: str) -> str:
 def _validate_principal_token(value: object, field_name: str) -> str:
     ident = _validate_identifier(value, field_name)
     low = ident.lower()
-    if low == "self" or low.startswith("persona:") or low.startswith("persona-"):
-        raise ValidationError(f"{field_name} cannot be self or a persona identifier")
+    if (
+        low in ("self", "custom")
+        or low.startswith("persona:")
+        or low.startswith("persona-")
+    ):
+        raise ValidationError(
+            f"{field_name} cannot be self, custom, or a persona identifier"
+        )
+    return ident
+
+
+def _validate_named_recipient(value: object, field_name: str) -> str:
+    ident = _validate_principal_token(value, field_name)
+    if not _RECIPIENT_ID_RE.fullmatch(ident):
+        raise ValidationError(
+            f"{field_name} must be a valid named recipient identifier"
+        )
     return ident
 
 
@@ -487,9 +492,7 @@ def _validate_scope(scope: object) -> Scope:
     return scope
 
 
-def _validate_context_any_grant(
-    ctx: object, allowed_grants: frozenset[str]
-) -> PrincipalContext:
+def _validate_context(ctx: object) -> PrincipalContext:
     if not isinstance(ctx, PrincipalContext):
         raise ValidationError("ctx must be a PrincipalContext instance")
     _validate_scope(ctx.scope)
@@ -498,15 +501,7 @@ def _validate_context_any_grant(
         _validate_identifier(ctx.persona_id, "persona_id")
         if ctx.persona_id == ctx.principal_id:
             raise ValidationError("principal_id cannot equal persona_id")
-    if not isinstance(ctx.grants, (frozenset, set)):
-        raise AuthorizationError("context grants must be a set or frozenset")
-    if not (ctx.grants & allowed_grants):
-        raise AuthorizationError("missing required operation grant")
     return ctx
-
-
-def _validate_context(ctx: object, required_grant: str) -> PrincipalContext:
-    return _validate_context_any_grant(ctx, frozenset({required_grant}))
 
 
 def _coerce_handoff_payload(payload: HandoffPayload | Mapping[str, object]) -> HandoffPayload:
@@ -535,7 +530,7 @@ def _coerce_handoff_payload(payload: HandoffPayload | Mapping[str, object]) -> H
         raise ValidationError("payload must be HandoffPayload or Mapping")
 
     request_id = _validate_identifier(hp.request_id, "request_id")
-    recipient_id = _validate_principal_token(hp.recipient_id, "recipient_id")
+    recipient_id = _validate_named_recipient(hp.recipient_id, "recipient_id")
     if type(hp.report_kind) is not str or hp.report_kind not in REPORT_KINDS:
         raise ValidationError(f"invalid report_kind: {hp.report_kind!r}")
     summary = _validate_safe_text(hp.summary, "summary", max_len=MAX_SUMMARY_LEN)
@@ -613,7 +608,10 @@ def _format_canonical_comment(record: Mapping[str, object]) -> tuple[str, str]:
 def _validate_evidence(evidence: object) -> str:
     if type(evidence) is str:
         safe = _validate_safe_text(evidence, "evidence", max_len=MAX_TEXT_LEN)
-        return _sha256_hex(_canonical_json({"kind": "text", "value": safe}))
+        normalized = " ".join(unicodedata.normalize("NFKC", safe).casefold().split())
+        if not normalized:
+            raise ValidationError("evidence must be non-empty")
+        return _sha256_hex(_canonical_json({"kind": "text", "value": normalized}))
     if isinstance(evidence, Mapping):
         if not evidence or len(evidence) > 16:
             raise ValidationError("evidence mapping must have 1..16 entries")
@@ -637,6 +635,159 @@ def _validate_evidence(evidence: object) -> str:
     raise ValidationError("evidence must be a string or bounded mapping")
 
 
+def _compute_progress_dedup_key(author_id: str, evidence_digest: str) -> str:
+    return _sha256_hex(
+        _canonical_json(
+            {
+                "author_id": author_id,
+                "domain": "task-progress-dedup-v1",
+                "evidence_digest": evidence_digest,
+            }
+        )
+    )
+
+
+def _create_schema_in_cursor(cur: sqlite3.Cursor) -> None:
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_state (
+            board_id TEXT NOT NULL,
+            tenant_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            current_manual_run_id INTEGER NOT NULL CHECK(current_manual_run_id > 0),
+            owner_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            claim_token TEXT,
+            hold_reason TEXT,
+            progress_seq INTEGER NOT NULL DEFAULT 0,
+            last_progress_at INTEGER,
+            last_manual_heartbeat_at INTEGER,
+            manual_heartbeat_count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (board_id, tenant_id, task_id)
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_principals (
+            board_id TEXT NOT NULL,
+            tenant_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            principal_id TEXT NOT NULL,
+            is_persona INTEGER NOT NULL DEFAULT 0 CHECK(is_persona IN (0, 1)),
+            is_eligible_recipient INTEGER NOT NULL DEFAULT 0 CHECK(is_eligible_recipient IN (0, 1)),
+            PRIMARY KEY (board_id, tenant_id, task_id, principal_id),
+            FOREIGN KEY (board_id, tenant_id, task_id)
+                REFERENCES task_state(board_id, tenant_id, task_id) ON DELETE CASCADE
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS comments (
+            comment_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            board_id TEXT NOT NULL,
+            tenant_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            manual_run_id INTEGER NOT NULL,
+            author_id TEXT NOT NULL,
+            body TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS handoff_events (
+            event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            comment_id INTEGER NOT NULL UNIQUE,
+            board_id TEXT NOT NULL,
+            tenant_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            manual_run_id INTEGER NOT NULL,
+            handoff_id TEXT NOT NULL,
+            event_type TEXT NOT NULL CHECK(event_type IN ('handoff.created', 'handoff.acked')),
+            actor_id TEXT NOT NULL,
+            comment_digest TEXT NOT NULL,
+            payload_digest TEXT NOT NULL,
+            request_id TEXT,
+            origin_comment_id INTEGER,
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY (comment_id) REFERENCES comments(comment_id)
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sender_retry_attempts (
+            attempt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            board_id TEXT NOT NULL,
+            tenant_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            manual_run_id INTEGER NOT NULL,
+            handoff_id TEXT NOT NULL,
+            attempt_number INTEGER NOT NULL CHECK(attempt_number >= 1 AND attempt_number <= 3),
+            attempt_kind TEXT NOT NULL CHECK(attempt_kind IN ('immediate', 'reminder')),
+            status TEXT NOT NULL CHECK(status IN ('in_flight', 'failed', 'unknown', 'delivered_unacked')),
+            admitted_at INTEGER NOT NULL,
+            resolved_at INTEGER,
+            outcome_detail TEXT,
+            UNIQUE (handoff_id, attempt_number)
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sender_attempt_outcomes (
+            board_id TEXT NOT NULL,
+            tenant_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            manual_run_id INTEGER NOT NULL,
+            handoff_id TEXT NOT NULL,
+            attempt_id INTEGER NOT NULL,
+            attempt_number INTEGER NOT NULL CHECK(attempt_number >= 1 AND attempt_number <= 3),
+            outcome TEXT NOT NULL CHECK(outcome IN ('failed', 'unknown', 'delivered_unacked')),
+            proven_non_send INTEGER NOT NULL DEFAULT 0 CHECK(proven_non_send IN (0, 1)),
+            recorded_at INTEGER NOT NULL,
+            outcome_detail TEXT,
+            PRIMARY KEY (board_id, tenant_id, task_id, manual_run_id, handoff_id, attempt_id, attempt_number)
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sender_scan_state (
+            board_id TEXT NOT NULL,
+            tenant_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            last_scan_at INTEGER NOT NULL,
+            PRIMARY KEY (board_id, tenant_id, task_id)
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_progress_evidence (
+            board_id TEXT NOT NULL,
+            tenant_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            manual_run_id INTEGER NOT NULL,
+            evidence_digest TEXT NOT NULL,
+            recorded_at INTEGER NOT NULL,
+            PRIMARY KEY (board_id, tenant_id, task_id, manual_run_id, evidence_digest)
+        )
+        """
+    )
+
+
+def _effective_producer_outcome(outcome_row: sqlite3.Row) -> str:
+    if outcome_row["outcome"] == "failed" and outcome_row["proven_non_send"] == 1:
+        return "failed"
+    if outcome_row["outcome"] == "delivered_unacked":
+        return "delivered_unacked"
+    return "unknown"
+
+
 class SQLiteHandoffStore:
     """Simple transactional storage seam backed by a disposable synthetic SQLite DB."""
 
@@ -657,118 +808,7 @@ class SQLiteHandoffStore:
 
     def _init_schema(self) -> None:
         with self.transaction(write=True) as cur:
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS task_state (
-                    board_id TEXT NOT NULL,
-                    tenant_id TEXT NOT NULL,
-                    task_id TEXT NOT NULL,
-                    current_manual_run_id INTEGER NOT NULL CHECK(current_manual_run_id > 0),
-                    owner_id TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    claim_token TEXT,
-                    hold_reason TEXT,
-                    progress_seq INTEGER NOT NULL DEFAULT 0,
-                    last_progress_at INTEGER,
-                    last_manual_heartbeat_at INTEGER,
-                    manual_heartbeat_count INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (board_id, tenant_id, task_id)
-                )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS task_principals (
-                    board_id TEXT NOT NULL,
-                    tenant_id TEXT NOT NULL,
-                    task_id TEXT NOT NULL,
-                    principal_id TEXT NOT NULL,
-                    is_persona INTEGER NOT NULL DEFAULT 0 CHECK(is_persona IN (0, 1)),
-                    is_eligible_recipient INTEGER NOT NULL DEFAULT 0 CHECK(is_eligible_recipient IN (0, 1)),
-                    PRIMARY KEY (board_id, tenant_id, task_id, principal_id),
-                    FOREIGN KEY (board_id, tenant_id, task_id)
-                        REFERENCES task_state(board_id, tenant_id, task_id) ON DELETE CASCADE
-                )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS comments (
-                    comment_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    board_id TEXT NOT NULL,
-                    tenant_id TEXT NOT NULL,
-                    task_id TEXT NOT NULL,
-                    manual_run_id INTEGER NOT NULL,
-                    author_id TEXT NOT NULL,
-                    body TEXT NOT NULL,
-                    created_at INTEGER NOT NULL
-                )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS handoff_events (
-                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    comment_id INTEGER NOT NULL UNIQUE,
-                    board_id TEXT NOT NULL,
-                    tenant_id TEXT NOT NULL,
-                    task_id TEXT NOT NULL,
-                    manual_run_id INTEGER NOT NULL,
-                    handoff_id TEXT NOT NULL,
-                    event_type TEXT NOT NULL CHECK(event_type IN ('handoff.created', 'handoff.acked')),
-                    actor_id TEXT NOT NULL,
-                    comment_digest TEXT NOT NULL,
-                    payload_digest TEXT NOT NULL,
-                    request_id TEXT,
-                    origin_comment_id INTEGER,
-                    created_at INTEGER NOT NULL,
-                    FOREIGN KEY (comment_id) REFERENCES comments(comment_id)
-                )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS sender_retry_attempts (
-                    attempt_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    board_id TEXT NOT NULL,
-                    tenant_id TEXT NOT NULL,
-                    task_id TEXT NOT NULL,
-                    manual_run_id INTEGER NOT NULL,
-                    handoff_id TEXT NOT NULL,
-                    attempt_number INTEGER NOT NULL CHECK(attempt_number >= 1 AND attempt_number <= 3),
-                    attempt_kind TEXT NOT NULL CHECK(attempt_kind IN ('immediate', 'reminder')),
-                    status TEXT NOT NULL CHECK(status IN ('in_flight', 'failed', 'unknown', 'delivered_unacked')),
-                    admitted_at INTEGER NOT NULL,
-                    resolved_at INTEGER,
-                    outcome_detail TEXT,
-                    UNIQUE (handoff_id, attempt_number)
-                )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS sender_scan_state (
-                    board_id TEXT NOT NULL,
-                    tenant_id TEXT NOT NULL,
-                    task_id TEXT NOT NULL,
-                    last_scan_at INTEGER NOT NULL,
-                    PRIMARY KEY (board_id, tenant_id, task_id)
-                )
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS task_progress_evidence (
-                    board_id TEXT NOT NULL,
-                    tenant_id TEXT NOT NULL,
-                    task_id TEXT NOT NULL,
-                    manual_run_id INTEGER NOT NULL,
-                    evidence_digest TEXT NOT NULL,
-                    recorded_at INTEGER NOT NULL,
-                    PRIMARY KEY (board_id, tenant_id, task_id, manual_run_id, evidence_digest)
-                )
-                """
-            )
+            _create_schema_in_cursor(cur)
 
     def close(self) -> None:
         with self._lock:
@@ -862,8 +902,8 @@ class SQLiteHandoffStore:
                     (board_id, tenant_id, task_id, persona),
                 )
 
-    def sync_task_state(
-        self,
+    @staticmethod
+    def _prepare_sync_task_state_args(
         board_id: str,
         tenant_id: str,
         task_id: str,
@@ -872,7 +912,6 @@ class SQLiteHandoffStore:
         status: str,
         claim_token: str | None,
         hold_reason: str | None,
-        h1_recipients: Iterable[str],
     ) -> None:
         _validate_identifier(board_id, "board_id")
         _validate_identifier(tenant_id, "tenant_id")
@@ -884,150 +923,228 @@ class SQLiteHandoffStore:
             _validate_identifier(claim_token, "claim_token")
         if hold_reason is not None:
             _validate_safe_text(hold_reason, "hold_reason", max_len=MAX_ID_LEN)
-        if isinstance(h1_recipients, (str, bytes, bytearray, Mapping)) or not isinstance(
-            h1_recipients, Iterable
+
+    @staticmethod
+    def _apply_sync_task_state_in_cursor(
+        cur: sqlite3.Cursor,
+        *,
+        board_id: str,
+        tenant_id: str,
+        task_id: str,
+        current_manual_run_id: int,
+        owner_id: str,
+        status: str,
+        claim_token: str | None,
+        hold_reason: str | None,
+        confirm_owner_change: Callable[[], bool] | None = None,
+    ) -> bool:
+        persona_conflict = cur.execute(
+            """
+            SELECT 1 FROM task_principals
+            WHERE board_id = ? AND tenant_id = ? AND task_id = ?
+              AND principal_id = ? AND is_persona = 1
+            """,
+            (board_id, tenant_id, task_id, owner_id),
+        ).fetchone()
+        if persona_conflict is not None:
+            raise ValidationError(
+                f"owner_id conflicts with registered persona: {owner_id}"
+            )
+        existing = cur.execute(
+            """
+            SELECT current_manual_run_id, owner_id, status, claim_token, hold_reason
+            FROM task_state
+            WHERE board_id = ? AND tenant_id = ? AND task_id = ?
+            """,
+            (board_id, tenant_id, task_id),
+        ).fetchone()
+        if existing is None:
+            cur.execute(
+                """
+                INSERT INTO task_state (
+                    board_id, tenant_id, task_id, current_manual_run_id,
+                    owner_id, status, claim_token, hold_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    board_id,
+                    tenant_id,
+                    task_id,
+                    current_manual_run_id,
+                    owner_id,
+                    status,
+                    claim_token,
+                    hold_reason,
+                ),
+            )
+        elif current_manual_run_id < existing["current_manual_run_id"]:
+            return True
+        elif current_manual_run_id > existing["current_manual_run_id"]:
+            cur.execute(
+                """
+                UPDATE task_state
+                SET current_manual_run_id = ?,
+                    owner_id = ?,
+                    status = ?,
+                    claim_token = ?,
+                    hold_reason = ?,
+                    last_progress_at = NULL,
+                    last_manual_heartbeat_at = NULL,
+                    manual_heartbeat_count = 0
+                WHERE board_id = ? AND tenant_id = ? AND task_id = ?
+                """,
+                (
+                    current_manual_run_id,
+                    owner_id,
+                    status,
+                    claim_token,
+                    hold_reason,
+                    board_id,
+                    tenant_id,
+                    task_id,
+                ),
+            )
+        elif (
+            existing["owner_id"] != owner_id
+            or existing["status"] != status
+            or existing["claim_token"] != claim_token
+            or existing["hold_reason"] != hold_reason
         ):
-            raise ValidationError("h1_recipients must be an iterable of principal identifiers")
+            owner_changed = existing["owner_id"] != owner_id
+            if owner_changed and confirm_owner_change is not None:
+                if not confirm_owner_change():
+                    return False
+            cur.execute(
+                """
+                UPDATE task_state
+                SET owner_id = ?,
+                    status = ?,
+                    claim_token = ?,
+                    hold_reason = ?,
+                    last_progress_at = CASE WHEN ? THEN NULL ELSE last_progress_at END
+                WHERE board_id = ? AND tenant_id = ? AND task_id = ?
+                """,
+                (
+                    owner_id,
+                    status,
+                    claim_token,
+                    hold_reason,
+                    1 if owner_changed else 0,
+                    board_id,
+                    tenant_id,
+                    task_id,
+                ),
+            )
+        return True
 
-        desired_recipients: list[str] = []
-        seen_recipients: set[str] = set()
-        for pid in h1_recipients:
-            clean_pid = _validate_principal_token(pid, "h1_recipient")
-            if clean_pid not in seen_recipients:
-                seen_recipients.add(clean_pid)
-                desired_recipients.append(clean_pid)
+    @classmethod
+    def _sync_task_state_in_cursor(
+        cls,
+        cur: sqlite3.Cursor,
+        board_id: str,
+        tenant_id: str,
+        task_id: str,
+        current_manual_run_id: int,
+        owner_id: str,
+        status: str,
+        claim_token: str | None,
+        hold_reason: str | None,
+    ) -> bool:
+        cls._prepare_sync_task_state_args(
+            board_id,
+            tenant_id,
+            task_id,
+            current_manual_run_id,
+            owner_id,
+            status,
+            claim_token,
+            hold_reason,
+        )
+        return cls._apply_sync_task_state_in_cursor(
+            cur,
+            board_id=board_id,
+            tenant_id=tenant_id,
+            task_id=task_id,
+            current_manual_run_id=current_manual_run_id,
+            owner_id=owner_id,
+            status=status,
+            claim_token=claim_token,
+            hold_reason=hold_reason,
+        )
 
+    def sync_task_state(
+        self,
+        board_id: str,
+        tenant_id: str,
+        task_id: str,
+        current_manual_run_id: int,
+        owner_id: str,
+        status: str,
+        claim_token: str | None,
+        hold_reason: str | None,
+    ) -> None:
+        self._prepare_sync_task_state_args(
+            board_id,
+            tenant_id,
+            task_id,
+            current_manual_run_id,
+            owner_id,
+            status,
+            claim_token,
+            hold_reason,
+        )
         with self.transaction(write=True) as cur:
-            existing = cur.execute(
-                """
-                SELECT current_manual_run_id, owner_id, status, claim_token, hold_reason
-                FROM task_state
-                WHERE board_id = ? AND tenant_id = ? AND task_id = ?
-                """,
-                (board_id, tenant_id, task_id),
-            ).fetchone()
-            if existing is None:
-                cur.execute(
-                    """
-                    INSERT INTO task_state (
-                        board_id, tenant_id, task_id, current_manual_run_id,
-                        owner_id, status, claim_token, hold_reason
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        board_id,
-                        tenant_id,
-                        task_id,
-                        current_manual_run_id,
-                        owner_id,
-                        status,
-                        claim_token,
-                        hold_reason,
-                    ),
-                )
-            elif existing["current_manual_run_id"] != current_manual_run_id:
-                cur.execute(
-                    """
-                    UPDATE task_state
-                    SET current_manual_run_id = ?,
-                        owner_id = ?,
-                        status = ?,
-                        claim_token = ?,
-                        hold_reason = ?,
-                        last_progress_at = NULL,
-                        last_manual_heartbeat_at = NULL,
-                        manual_heartbeat_count = 0
-                    WHERE board_id = ? AND tenant_id = ? AND task_id = ?
-                    """,
-                    (
-                        current_manual_run_id,
-                        owner_id,
-                        status,
-                        claim_token,
-                        hold_reason,
-                        board_id,
-                        tenant_id,
-                        task_id,
-                    ),
-                )
-            elif (
-                existing["owner_id"] != owner_id
-                or existing["status"] != status
-                or existing["claim_token"] != claim_token
-                or existing["hold_reason"] != hold_reason
-            ):
-                cur.execute(
-                    """
-                    UPDATE task_state
-                    SET owner_id = ?,
-                        status = ?,
-                        claim_token = ?,
-                        hold_reason = ?
-                    WHERE board_id = ? AND tenant_id = ? AND task_id = ?
-                    """,
-                    (
-                        owner_id,
-                        status,
-                        claim_token,
-                        hold_reason,
-                        board_id,
-                        tenant_id,
-                        task_id,
-                    ),
-                )
+            self._apply_sync_task_state_in_cursor(
+                cur,
+                board_id=board_id,
+                tenant_id=tenant_id,
+                task_id=task_id,
+                current_manual_run_id=current_manual_run_id,
+                owner_id=owner_id,
+                status=status,
+                claim_token=claim_token,
+                hold_reason=hold_reason,
+            )
 
-            principal_rows = cur.execute(
-                """
-                SELECT principal_id, is_persona, is_eligible_recipient
-                FROM task_principals
-                WHERE board_id = ? AND tenant_id = ? AND task_id = ?
-                """,
-                (board_id, tenant_id, task_id),
-            ).fetchall()
-            persona_ids = {
-                r["principal_id"] for r in principal_rows if r["is_persona"] == 1
-            }
-            for pid in desired_recipients:
-                if pid in persona_ids:
-                    raise ValidationError(
-                        f"h1_recipient conflicts with registered persona: {pid}"
-                    )
-            existing_non_persona = {
-                r["principal_id"]: r["is_eligible_recipient"]
-                for r in principal_rows
-                if r["is_persona"] == 0
-            }
-            for pid in existing_non_persona:
-                if pid not in seen_recipients:
-                    cur.execute(
-                        """
-                        DELETE FROM task_principals
-                        WHERE board_id = ? AND tenant_id = ? AND task_id = ?
-                          AND principal_id = ? AND is_persona = 0
-                        """,
-                        (board_id, tenant_id, task_id, pid),
-                    )
-            for pid in desired_recipients:
-                if pid not in existing_non_persona:
-                    cur.execute(
-                        """
-                        INSERT INTO task_principals (
-                            board_id, tenant_id, task_id, principal_id,
-                            is_persona, is_eligible_recipient
-                        ) VALUES (?, ?, ?, ?, 0, 1)
-                        """,
-                        (board_id, tenant_id, task_id, pid),
-                    )
-                elif existing_non_persona[pid] != 1:
-                    cur.execute(
-                        """
-                        UPDATE task_principals
-                        SET is_eligible_recipient = 1
-                        WHERE board_id = ? AND tenant_id = ? AND task_id = ?
-                          AND principal_id = ? AND is_persona = 0
-                        """,
-                        (board_id, tenant_id, task_id, pid),
-                    )
+    def _sync_task_state_if_current(
+        self,
+        board_id: str,
+        tenant_id: str,
+        task_id: str,
+        current_manual_run_id: int,
+        owner_id: str,
+        status: str,
+        claim_token: str | None,
+        hold_reason: str | None,
+        *,
+        is_current: Callable[[], bool],
+        only_on_owner_change: bool = False,
+    ) -> bool:
+        self._prepare_sync_task_state_args(
+            board_id,
+            tenant_id,
+            task_id,
+            current_manual_run_id,
+            owner_id,
+            status,
+            claim_token,
+            hold_reason,
+        )
+        with self.transaction(write=True) as cur:
+            if not only_on_owner_change and not is_current():
+                return False
+            return self._apply_sync_task_state_in_cursor(
+                cur,
+                board_id=board_id,
+                tenant_id=tenant_id,
+                task_id=task_id,
+                current_manual_run_id=current_manual_run_id,
+                owner_id=owner_id,
+                status=status,
+                claim_token=claim_token,
+                hold_reason=hold_reason,
+                confirm_owner_change=is_current if only_on_owner_change else None,
+            )
 
     def set_task_hold(
         self,
@@ -1184,6 +1301,190 @@ class SQLiteHandoffStore:
             for r in rows
         )
 
+    def record_producer_attempt_outcome(
+        self,
+        *,
+        board_id: str,
+        tenant_id: str,
+        task_id: str,
+        manual_run_id: int,
+        handoff_id: str,
+        attempt_id: int,
+        attempt_number: int,
+        outcome: str,
+        proven_non_send: bool,
+        recorded_at: int,
+        detail: str = "",
+    ) -> bool:
+        """Persist an immutable attempt-bound producer delivery outcome."""
+        _validate_identifier(board_id, "board_id")
+        _validate_identifier(tenant_id, "tenant_id")
+        _validate_identifier(task_id, "task_id")
+        _require_strict_pos_int(manual_run_id, "manual_run_id")
+        _validate_identifier(handoff_id, "handoff_id")
+        _require_strict_pos_int(attempt_id, "attempt_id")
+        _require_strict_pos_int(attempt_number, "attempt_number")
+        if attempt_number > MAX_TOTAL_ATTEMPTS:
+            raise ValidationError("attempt_number exceeds MAX_TOTAL_ATTEMPTS")
+        if type(outcome) is not str or outcome not in ATTEMPT_OUTCOMES:
+            raise ValidationError(f"invalid attempt outcome: {outcome!r}")
+        if type(proven_non_send) is not bool:
+            raise ValidationError("proven_non_send must be a bool")
+        _require_strict_nonneg_int(recorded_at, "recorded_at")
+        safe_detail = _validate_safe_text(
+            detail, "detail", max_len=MAX_SUMMARY_LEN, allow_empty=True
+        )
+        # Only proven_non_send=True may persist as 'failed'; unproven failure downgrades to 'unknown'.
+        if outcome == "failed" and proven_non_send:
+            persisted_outcome = "failed"
+            persisted_proven = 1
+        elif outcome == "delivered_unacked":
+            persisted_outcome = "delivered_unacked"
+            persisted_proven = 0
+        else:
+            persisted_outcome = "unknown"
+            persisted_proven = 0
+
+        with self.transaction(write=True) as cur:
+            att_row = cur.execute(
+                """
+                SELECT status FROM sender_retry_attempts
+                WHERE board_id = ? AND tenant_id = ? AND task_id = ?
+                  AND manual_run_id = ? AND handoff_id = ?
+                  AND attempt_id = ? AND attempt_number = ?
+                """,
+                (
+                    board_id,
+                    tenant_id,
+                    task_id,
+                    manual_run_id,
+                    handoff_id,
+                    attempt_id,
+                    attempt_number,
+                ),
+            ).fetchone()
+            if att_row is None:
+                return False
+
+            existing = cur.execute(
+                """
+                SELECT outcome, proven_non_send, recorded_at, outcome_detail
+                FROM sender_attempt_outcomes
+                WHERE board_id = ? AND tenant_id = ? AND task_id = ?
+                  AND manual_run_id = ? AND handoff_id = ?
+                  AND attempt_id = ? AND attempt_number = ?
+                """,
+                (
+                    board_id,
+                    tenant_id,
+                    task_id,
+                    manual_run_id,
+                    handoff_id,
+                    attempt_id,
+                    attempt_number,
+                ),
+            ).fetchone()
+            if existing is None:
+                if (
+                    att_row["status"] in ("failed", "unknown", "delivered_unacked")
+                    and att_row["status"] != persisted_outcome
+                ):
+                    conflict_detail = (
+                        f"conflict:{att_row['status']}_vs_{persisted_outcome}"[:MAX_SUMMARY_LEN]
+                    )
+                    persisted_outcome = "unknown"
+                    persisted_proven = 0
+                    safe_detail = conflict_detail
+                    cur.execute(
+                        """
+                        UPDATE sender_retry_attempts
+                        SET status = 'unknown',
+                            resolved_at = COALESCE(resolved_at, ?),
+                            outcome_detail = ?
+                        WHERE attempt_id = ? AND status IN ('failed', 'unknown', 'delivered_unacked')
+                        """,
+                        (recorded_at, conflict_detail, attempt_id),
+                    )
+                cur.execute(
+                    """
+                    INSERT INTO sender_attempt_outcomes (
+                        board_id, tenant_id, task_id, manual_run_id, handoff_id,
+                        attempt_id, attempt_number, outcome, proven_non_send,
+                        recorded_at, outcome_detail
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        board_id,
+                        tenant_id,
+                        task_id,
+                        manual_run_id,
+                        handoff_id,
+                        attempt_id,
+                        attempt_number,
+                        persisted_outcome,
+                        persisted_proven,
+                        recorded_at,
+                        safe_detail,
+                    ),
+                )
+                return True
+
+            existing_eff = _effective_producer_outcome(existing)
+            if existing_eff == persisted_outcome:
+                return False
+
+            # Contradictory producer signals for the same attempt must never leave a usable non-send.
+            conflict_detail = (
+                f"conflict:{existing_eff}_vs_{persisted_outcome}"[:MAX_SUMMARY_LEN]
+            )
+            cur.execute(
+                """
+                UPDATE sender_attempt_outcomes
+                SET outcome = 'unknown',
+                    proven_non_send = 0,
+                    recorded_at = ?,
+                    outcome_detail = ?
+                WHERE board_id = ? AND tenant_id = ? AND task_id = ?
+                  AND manual_run_id = ? AND handoff_id = ?
+                  AND attempt_id = ? AND attempt_number = ?
+                """,
+                (
+                    recorded_at,
+                    conflict_detail,
+                    board_id,
+                    tenant_id,
+                    task_id,
+                    manual_run_id,
+                    handoff_id,
+                    attempt_id,
+                    attempt_number,
+                ),
+            )
+            cur.execute(
+                """
+                UPDATE sender_retry_attempts
+                SET status = 'unknown',
+                    resolved_at = COALESCE(resolved_at, ?),
+                    outcome_detail = ?
+                WHERE board_id = ? AND tenant_id = ? AND task_id = ?
+                  AND manual_run_id = ? AND handoff_id = ?
+                  AND attempt_id = ? AND attempt_number = ?
+                  AND status IN ('failed', 'delivered_unacked')
+                """,
+                (
+                    recorded_at,
+                    conflict_detail,
+                    board_id,
+                    tenant_id,
+                    task_id,
+                    manual_run_id,
+                    handoff_id,
+                    attempt_id,
+                    attempt_number,
+                ),
+            )
+            return False
+
 
 class OfflineHandoffService:
     """Offline H1 handoff protocol, replay verification, retry admission, and progress."""
@@ -1202,10 +1503,38 @@ class OfflineHandoffService:
         self._store = store
         self._clock = clock
         self._reminder_recipient = reminder_recipient
+        self._local = threading.local()
         self._issued_inspections: dict[
             int,
             tuple[weakref.ref[SyntheticInspection], str, Scope, int, str, str, int],
         ] = {}
+
+    @contextmanager
+    def _atomic_pre_send_non_send(
+        self,
+        *,
+        scope: Scope,
+        handoff_id: str,
+        attempt_id: int,
+        attempt_number: int | None,
+        detail: str,
+    ) -> Iterator[None]:
+        """Bind a one-shot, thread-local genuine pre-send non-send proof to a single attempt."""
+        prev = getattr(self._local, "pre_send_non_send", None)
+        self._local.pre_send_non_send = (
+            scope.board_id,
+            scope.tenant_id,
+            scope.task_id,
+            scope.manual_run_id,
+            handoff_id,
+            attempt_id,
+            attempt_number,
+            detail,
+        )
+        try:
+            yield
+        finally:
+            self._local.pre_send_non_send = prev
 
     def _record_issued_inspection(self, inspection: SyntheticInspection) -> None:
         insp_key = id(inspection)
@@ -1289,22 +1618,6 @@ class OfflineHandoffService:
             (scope.board_id, scope.tenant_id, scope.task_id, principal_id),
         ).fetchone()
         return bool(row is not None and row["is_persona"] == 1)
-
-    def _is_eligible_recipient(
-        self, cur: sqlite3.Cursor, scope: Scope, recipient_id: str
-    ) -> bool:
-        row = cur.execute(
-            """
-            SELECT is_persona, is_eligible_recipient FROM task_principals
-            WHERE board_id = ? AND tenant_id = ? AND task_id = ? AND principal_id = ?
-            """,
-            (scope.board_id, scope.tenant_id, scope.task_id, recipient_id),
-        ).fetchone()
-        return bool(
-            row is not None
-            and row["is_persona"] == 0
-            and row["is_eligible_recipient"] == 1
-        )
 
     def _replay_in_cursor(
         self,
@@ -1532,7 +1845,7 @@ class OfflineHandoffService:
         ctx: PrincipalContext,
         handoff_id: str,
     ) -> ReplayedHandoff:
-        _validate_context_any_grant(ctx, _READ_ELIGIBLE_GRANTS)
+        _validate_context(ctx)
         hid = _validate_identifier(handoff_id, "handoff_id")
         scope = ctx.scope
 
@@ -1564,38 +1877,27 @@ class OfflineHandoffService:
                 raise StaleRunError("handoff belongs to a different manual run")
 
             if ctx.principal_id == target.sender_id:
-                if not (ctx.grants & _OWNER_READ_GRANTS):
-                    raise AuthorizationError(
-                        "sender read requires handoff:send or handoff:reminder_scan grant"
-                    )
                 if task["owner_id"] != ctx.principal_id:
                     raise AuthorizationError("sender is no longer current task owner")
                 return target
 
             if ctx.principal_id == target.recipient_id:
-                if GRANT_HANDOFF_ACK not in ctx.grants:
-                    raise AuthorizationError("recipient read requires handoff:ack grant")
                 if (
                     task["owner_id"] != target.sender_id
                     or self._is_registered_persona(cur, scope, target.sender_id)
                 ):
                     raise AuthorizationError("handoff sender is no longer current task owner")
-                if (
-                    ctx.principal_id == task["owner_id"]
-                    or not self._is_eligible_recipient(cur, scope, ctx.principal_id)
-                ):
-                    raise AuthorizationError(
-                        "recipient is no longer an eligible non-persona recipient"
-                    )
+                if ctx.principal_id == task["owner_id"]:
+                    raise AuthorizationError("recipient cannot be current task owner")
                 return target
 
-            raise AuthorizationError("principal is not authorized to read this handoff")
+            raise AuthorizationError("principal is not a participant in this handoff")
 
     def list_pending_sent_handoffs(
         self,
         ctx: PrincipalContext,
     ) -> tuple[ReplayedHandoff, ...]:
-        _validate_context_any_grant(ctx, _OWNER_READ_GRANTS)
+        _validate_context(ctx)
         scope = ctx.scope
 
         with self._store.transaction(write=False) as cur:
@@ -1643,6 +1945,20 @@ class OfflineHandoffService:
         immediate_route_unavailable: bool = False,
     ) -> NotificationEligibility:
         if handoff.acked:
+            in_flight_rows = cur.execute(
+                """
+                SELECT attempt_id, board_id, tenant_id, task_id, manual_run_id,
+                       handoff_id, attempt_number, attempt_kind, status, admitted_at
+                FROM sender_retry_attempts
+                WHERE handoff_id = ? AND status = 'in_flight'
+                ORDER BY attempt_number ASC
+                """,
+                (handoff.handoff_id,),
+            ).fetchall()
+            for att in in_flight_rows:
+                self._reconcile_in_flight_attempt_in_cursor(
+                    cur, att=att, now=now
+                )
             return NotificationEligibility(
                 eligible=False,
                 admitted=False,
@@ -1700,7 +2016,6 @@ class OfflineHandoffService:
             handoff.recipient_id == task_row["owner_id"]
             or handoff.recipient_id == handoff.sender_id
             or self._is_registered_persona(cur, handoff_scope, handoff.recipient_id)
-            or not self._is_eligible_recipient(cur, handoff_scope, handoff.recipient_id)
         ):
             return NotificationEligibility(
                 eligible=False,
@@ -1714,7 +2029,8 @@ class OfflineHandoffService:
 
         attempts = cur.execute(
             """
-            SELECT attempt_id, attempt_number, attempt_kind, status, admitted_at
+            SELECT attempt_id, board_id, tenant_id, task_id, manual_run_id,
+                   handoff_id, attempt_number, attempt_kind, status, admitted_at
             FROM sender_retry_attempts
             WHERE handoff_id = ?
             ORDER BY attempt_number ASC
@@ -1723,7 +2039,68 @@ class OfflineHandoffService:
         ).fetchall()
 
         for att in attempts:
-            if att["status"] == "in_flight":
+            att_status = att["status"]
+            if att_status == "in_flight":
+                att_status = self._reconcile_in_flight_attempt_in_cursor(
+                    cur, att=att, now=now
+                )
+            elif att_status == "failed":
+                prod_row = cur.execute(
+                    """
+                    SELECT outcome, proven_non_send, recorded_at, outcome_detail
+                    FROM sender_attempt_outcomes
+                    WHERE board_id = ? AND tenant_id = ? AND task_id = ?
+                      AND manual_run_id = ? AND handoff_id = ?
+                      AND attempt_id = ? AND attempt_number = ?
+                    """,
+                    (
+                        att["board_id"],
+                        att["tenant_id"],
+                        att["task_id"],
+                        att["manual_run_id"],
+                        att["handoff_id"],
+                        att["attempt_id"],
+                        att["attempt_number"],
+                    ),
+                ).fetchone()
+                if (
+                    prod_row is None
+                    or self._effective_producer_outcome(prod_row) != "failed"
+                ):
+                    if prod_row is not None:
+                        resolved_at = (
+                            prod_row["recorded_at"]
+                            if prod_row["recorded_at"] is not None
+                            else now
+                        )
+                        cur.execute(
+                            """
+                            UPDATE sender_retry_attempts
+                            SET status = 'unknown', resolved_at = ?, outcome_detail = ?
+                            WHERE attempt_id = ? AND status = 'failed'
+                            """,
+                            (
+                                resolved_at,
+                                prod_row["outcome_detail"] or "",
+                                att["attempt_id"],
+                            ),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            UPDATE sender_retry_attempts
+                            SET status = 'unknown',
+                                resolved_at = COALESCE(resolved_at, ?),
+                                outcome_detail = COALESCE(NULLIF(outcome_detail, ''), 'unproven_non_send')
+                            WHERE attempt_id = ? AND status = 'failed'
+                            """,
+                            (
+                                now,
+                                att["attempt_id"],
+                            ),
+                        )
+                    att_status = "unknown"
+            if att_status == "in_flight":
                 return NotificationEligibility(
                     eligible=False,
                     admitted=False,
@@ -1732,6 +2109,16 @@ class OfflineHandoffService:
                     attempt_kind=None,
                     admitted_at=None,
                     reason="in_flight",
+                )
+            if att_status == "unknown":
+                return NotificationEligibility(
+                    eligible=False,
+                    admitted=False,
+                    attempt_id=None,
+                    attempt_number=None,
+                    attempt_kind=None,
+                    admitted_at=None,
+                    reason="unresolved_unknown",
                 )
 
         if len(attempts) >= MAX_TOTAL_ATTEMPTS:
@@ -1782,6 +2169,27 @@ class OfflineHandoffService:
                     _IMMEDIATE_ROUTE_UNAVAILABLE_DETAIL,
                 ),
             )
+            attempt_id = int(cur.lastrowid)
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO sender_attempt_outcomes (
+                    board_id, tenant_id, task_id, manual_run_id, handoff_id,
+                    attempt_id, attempt_number, outcome, proven_non_send,
+                    recorded_at, outcome_detail
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'failed', 1, ?, ?)
+                """,
+                (
+                    handoff.board_id,
+                    handoff.tenant_id,
+                    handoff.task_id,
+                    handoff.manual_run_id,
+                    handoff.handoff_id,
+                    attempt_id,
+                    next_number,
+                    now,
+                    _IMMEDIATE_ROUTE_UNAVAILABLE_DETAIL,
+                ),
+            )
         else:
             cur.execute(
                 """
@@ -1801,7 +2209,7 @@ class OfflineHandoffService:
                     now,
                 ),
             )
-        attempt_id = int(cur.lastrowid)
+            attempt_id = int(cur.lastrowid)
         return NotificationEligibility(
             eligible=True,
             admitted=True,
@@ -1811,6 +2219,53 @@ class OfflineHandoffService:
             admitted_at=now,
             reason="immediate_admitted" if kind == "immediate" else "reminder_admitted",
         )
+
+    _effective_producer_outcome = staticmethod(_effective_producer_outcome)
+
+    def _reconcile_in_flight_attempt_in_cursor(
+        self,
+        cur: sqlite3.Cursor,
+        *,
+        att: sqlite3.Row,
+        now: int,
+    ) -> str:
+        """Reconcile an in_flight attempt solely from an exact attempt-bound producer outcome."""
+        outcome_row = cur.execute(
+            """
+            SELECT outcome, proven_non_send, recorded_at, outcome_detail
+            FROM sender_attempt_outcomes
+            WHERE board_id = ? AND tenant_id = ? AND task_id = ?
+              AND manual_run_id = ? AND handoff_id = ?
+              AND attempt_id = ? AND attempt_number = ?
+            """,
+            (
+                att["board_id"],
+                att["tenant_id"],
+                att["task_id"],
+                att["manual_run_id"],
+                att["handoff_id"],
+                att["attempt_id"],
+                att["attempt_number"],
+            ),
+        ).fetchone()
+        if outcome_row is None:
+            return "in_flight"
+        resolved_status = self._effective_producer_outcome(outcome_row)
+        resolved_at = outcome_row["recorded_at"] if outcome_row["recorded_at"] is not None else now
+        cur.execute(
+            """
+            UPDATE sender_retry_attempts
+            SET status = ?, resolved_at = ?, outcome_detail = ?
+            WHERE attempt_id = ? AND status = 'in_flight'
+            """,
+            (
+                resolved_status,
+                resolved_at,
+                outcome_row["outcome_detail"] or "",
+                att["attempt_id"],
+            ),
+        )
+        return resolved_status
 
     def create_handoff(
         self,
@@ -1823,8 +2278,15 @@ class OfflineHandoffService:
         self,
         ctx: PrincipalContext,
         payload: HandoffPayload | Mapping[str, object],
+        *,
+        before_write: Callable[[sqlite3.Cursor], None] | None = None,
     ) -> HandoffResult:
-        return self._create_handoff(ctx, payload, immediate_route_unavailable=True)
+        return self._create_handoff(
+            ctx,
+            payload,
+            immediate_route_unavailable=True,
+            before_write=before_write,
+        )
 
     def _create_handoff(
         self,
@@ -1832,9 +2294,10 @@ class OfflineHandoffService:
         payload: HandoffPayload | Mapping[str, object],
         *,
         immediate_route_unavailable: bool = False,
+        before_write: Callable[[sqlite3.Cursor], None] | None = None,
     ) -> HandoffResult:
-        # Check grants and input safety BEFORE any replay or DB lookup.
-        _validate_context(ctx, GRANT_HANDOFF_SEND)
+        # Validate context and input safety BEFORE any replay or DB lookup.
+        _validate_context(ctx)
         hp = _coerce_handoff_payload(payload)
         scope = ctx.scope
 
@@ -1845,8 +2308,10 @@ class OfflineHandoffService:
         replayed = False
         committed_comment_id: int | None = None
 
-        # Transaction 1: revalidate owner/eligibility under serialization & commit shared truth.
+        # Transaction 1: revalidate owner & scope under serialization & commit shared truth.
         with self._store.transaction(write=True) as cur:
+            if before_write is not None:
+                before_write(cur)
             task = self._load_task_row(
                 cur,
                 board_id=scope.board_id,
@@ -1863,8 +2328,6 @@ class OfflineHandoffService:
                 raise AuthorizationError("only current task owner may create handoff")
             if hp.recipient_id == ctx.principal_id or hp.recipient_id == task["owner_id"]:
                 raise AuthorizationError("cannot hand off to self or current owner")
-            if not self._is_eligible_recipient(cur, scope, hp.recipient_id):
-                raise AuthorizationError("recipient is not authorized for this task")
 
             history = self._replay_in_cursor(
                 cur,
@@ -2002,8 +2465,26 @@ class OfflineHandoffService:
         origin_comment_id: int,
         extra: Mapping[str, object] | None = None,
     ) -> AckReceipt:
-        # Check grants BEFORE replay or DB lookup.
-        _validate_context(ctx, GRANT_HANDOFF_ACK)
+        return self._ack_handoff(
+            ctx,
+            handoff_id=handoff_id,
+            origin_comment_id=_require_strict_pos_int(
+                origin_comment_id, "origin_comment_id"
+            ),
+            extra=extra,
+        )
+
+    def _ack_handoff(
+        self,
+        ctx: PrincipalContext,
+        *,
+        handoff_id: str,
+        origin_comment_id: int | None,
+        extra: Mapping[str, object] | None = None,
+        before_write: Callable[[sqlite3.Cursor], None] | None = None,
+    ) -> AckReceipt:
+        # Validate context and input safety BEFORE replay or DB lookup.
+        _validate_context(ctx)
         if extra is not None:
             for key in extra:
                 if key in FORBIDDEN_OVERRIDE_KEYS:
@@ -2011,11 +2492,17 @@ class OfflineHandoffService:
                 raise ValidationError(f"unexpected field in ACK: {key}")
 
         hid = _validate_identifier(handoff_id, "handoff_id")
-        orig_cid = _require_strict_pos_int(origin_comment_id, "origin_comment_id")
+        orig_cid = (
+            None
+            if origin_comment_id is None
+            else _require_strict_pos_int(origin_comment_id, "origin_comment_id")
+        )
         scope = ctx.scope
         now = self._clock.now()
 
         with self._store.transaction(write=True) as cur:
+            if before_write is not None:
+                before_write(cur)
             task = self._load_task_row(
                 cur,
                 board_id=scope.board_id,
@@ -2053,12 +2540,11 @@ class OfflineHandoffService:
             if (
                 target.recipient_id == task["owner_id"]
                 or target.recipient_id == target.sender_id
-                or not self._is_eligible_recipient(cur, scope, target.recipient_id)
             ):
                 raise AuthorizationError(
-                    "recipient is no longer an eligible non-persona recipient"
+                    "recipient cannot be current task owner or sender"
                 )
-            if orig_cid != target.comment_id:
+            if orig_cid is not None and orig_cid != target.comment_id:
                 raise CommentReferenceError(
                     f"origin_comment_id {orig_cid} does not match original comment_id"
                 )
@@ -2135,7 +2621,7 @@ class OfflineHandoffService:
     def admit_reminder(
         self, ctx: PrincipalContext, handoff_id: str
     ) -> NotificationEligibility:
-        _validate_context(ctx, GRANT_REMINDER_SCAN)
+        _validate_context(ctx)
         hid = _validate_identifier(handoff_id, "handoff_id")
         scope = ctx.scope
         now = self._clock.now()
@@ -2174,7 +2660,7 @@ class OfflineHandoffService:
             )
 
     def scan_reminders(self, ctx: PrincipalContext) -> ScanResult:
-        _validate_context(ctx, GRANT_REMINDER_SCAN)
+        _validate_context(ctx)
         scope = ctx.scope
         now = self._clock.now()
 
@@ -2266,10 +2752,13 @@ class OfflineHandoffService:
         attempt_id: int,
         outcome: str,
         detail: str = "",
+        attempt_number: int | None = None,
     ) -> AttemptResultRecord:
-        _validate_context(ctx, GRANT_REMINDER_SCAN)
+        _validate_context(ctx)
         hid = _validate_identifier(handoff_id, "handoff_id")
         aid = _require_strict_pos_int(attempt_id, "attempt_id")
+        if attempt_number is not None:
+            _require_strict_pos_int(attempt_number, "attempt_number")
         if type(outcome) is not str or outcome not in ATTEMPT_OUTCOMES:
             raise ValidationError(f"invalid attempt outcome: {outcome!r}")
         safe_detail = _validate_safe_text(
@@ -2278,6 +2767,8 @@ class OfflineHandoffService:
         scope = ctx.scope
         now = self._clock.now()
 
+        conflict_error: str | None = None
+        result: AttemptResultRecord | None = None
         with self._store.transaction(write=True) as cur:
             task = self._load_task_row(
                 cur,
@@ -2307,7 +2798,8 @@ class OfflineHandoffService:
 
             row = cur.execute(
                 """
-                SELECT attempt_id, board_id, tenant_id, task_id, manual_run_id, status
+                SELECT attempt_id, board_id, tenant_id, task_id, manual_run_id,
+                       attempt_number, status
                 FROM sender_retry_attempts
                 WHERE attempt_id = ? AND handoff_id = ?
                 """,
@@ -2323,6 +2815,10 @@ class OfflineHandoffService:
                 raise ScopeMismatchError("attempt scope mismatch")
             if row["manual_run_id"] != scope.manual_run_id:
                 raise StaleRunError("attempt belongs to a different manual run")
+            if attempt_number is not None and row["attempt_number"] != attempt_number:
+                raise ValidationError(
+                    f"attempt_number mismatch for attempt_id={aid}: expected {row['attempt_number']}, got {attempt_number}"
+                )
 
             if row["status"] != "in_flight":
                 return AttemptResultRecord(
@@ -2336,24 +2832,156 @@ class OfflineHandoffService:
                     reason="already_resolved",
                 )
 
-            cur.execute(
+            prod_row = cur.execute(
                 """
-                UPDATE sender_retry_attempts
-                SET status = ?, resolved_at = ?, outcome_detail = ?
-                WHERE attempt_id = ?
+                SELECT outcome, proven_non_send, recorded_at, outcome_detail
+                FROM sender_attempt_outcomes
+                WHERE board_id = ? AND tenant_id = ? AND task_id = ?
+                  AND manual_run_id = ? AND handoff_id = ?
+                  AND attempt_id = ? AND attempt_number = ?
                 """,
-                (outcome, now, safe_detail, aid),
-            )
-            return AttemptResultRecord(
-                attempt_id=aid,
-                handoff_id=hid,
-                applied=True,
-                stale=target.acked,
-                status=outcome,
-                acked=target.acked,
-                reopened=False,
-                reason="recorded_after_ack" if target.acked else "recorded",
-            )
+                (
+                    scope.board_id,
+                    scope.tenant_id,
+                    scope.task_id,
+                    scope.manual_run_id,
+                    hid,
+                    aid,
+                    row["attempt_number"],
+                ),
+            ).fetchone()
+            effective_outcome = outcome
+            if prod_row is not None:
+                persisted_effective = self._effective_producer_outcome(prod_row)
+                if persisted_effective != outcome:
+                    conflict_detail = (
+                        f"conflict:{persisted_effective}_vs_{outcome}"[:MAX_SUMMARY_LEN]
+                    )
+                    cur.execute(
+                        """
+                        UPDATE sender_attempt_outcomes
+                        SET outcome = 'unknown',
+                            proven_non_send = 0,
+                            recorded_at = ?,
+                            outcome_detail = ?
+                        WHERE board_id = ? AND tenant_id = ? AND task_id = ?
+                          AND manual_run_id = ? AND handoff_id = ?
+                          AND attempt_id = ? AND attempt_number = ?
+                        """,
+                        (
+                            now,
+                            conflict_detail,
+                            scope.board_id,
+                            scope.tenant_id,
+                            scope.task_id,
+                            scope.manual_run_id,
+                            hid,
+                            aid,
+                            row["attempt_number"],
+                        ),
+                    )
+                    cur.execute(
+                        """
+                        UPDATE sender_retry_attempts
+                        SET status = 'unknown', resolved_at = ?, outcome_detail = ?
+                        WHERE attempt_id = ?
+                        """,
+                        (now, conflict_detail, aid),
+                    )
+                    conflict_error = (
+                        f"attempt outcome {outcome!r} conflicts with persisted producer outcome {persisted_effective!r}"
+                    )
+                else:
+                    effective_outcome = persisted_effective
+            elif effective_outcome == "failed":
+                pre_send = getattr(self._local, "pre_send_non_send", None)
+                pre_send_matches = (
+                    pre_send is not None
+                    and pre_send[:6]
+                    == (
+                        scope.board_id,
+                        scope.tenant_id,
+                        scope.task_id,
+                        scope.manual_run_id,
+                        hid,
+                        aid,
+                    )
+                    and (pre_send[6] is None or pre_send[6] == row["attempt_number"])
+                    and pre_send[7] == safe_detail
+                )
+                if pre_send_matches:
+                    self._local.pre_send_non_send = None
+                    cur.execute(
+                        """
+                        INSERT OR IGNORE INTO sender_attempt_outcomes (
+                            board_id, tenant_id, task_id, manual_run_id, handoff_id,
+                            attempt_id, attempt_number, outcome, proven_non_send,
+                            recorded_at, outcome_detail
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'failed', 1, ?, ?)
+                        """,
+                        (
+                            scope.board_id,
+                            scope.tenant_id,
+                            scope.task_id,
+                            scope.manual_run_id,
+                            hid,
+                            aid,
+                            row["attempt_number"],
+                            now,
+                            safe_detail,
+                        ),
+                    )
+                else:
+                    # Never infer proven non-send from a bare failed settlement.
+                    effective_outcome = "unknown"
+            else:
+                cur.execute(
+                    """
+                    INSERT OR IGNORE INTO sender_attempt_outcomes (
+                        board_id, tenant_id, task_id, manual_run_id, handoff_id,
+                        attempt_id, attempt_number, outcome, proven_non_send,
+                        recorded_at, outcome_detail
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        scope.board_id,
+                        scope.tenant_id,
+                        scope.task_id,
+                        scope.manual_run_id,
+                        hid,
+                        aid,
+                        row["attempt_number"],
+                        effective_outcome,
+                        0,
+                        now,
+                        safe_detail,
+                    ),
+                )
+
+            if conflict_error is None:
+                cur.execute(
+                    """
+                    UPDATE sender_retry_attempts
+                    SET status = ?, resolved_at = ?, outcome_detail = ?
+                    WHERE attempt_id = ?
+                    """,
+                    (effective_outcome, now, safe_detail, aid),
+                )
+                result = AttemptResultRecord(
+                    attempt_id=aid,
+                    handoff_id=hid,
+                    applied=True,
+                    stale=target.acked,
+                    status=effective_outcome,
+                    acked=target.acked,
+                    reopened=False,
+                    reason="recorded_after_ack" if target.acked else "recorded",
+                )
+
+        if conflict_error is not None:
+            raise ConsistencyError(conflict_error)
+        assert result is not None
+        return result
 
     def record_progress(
         self,
@@ -2361,12 +2989,24 @@ class OfflineHandoffService:
         *,
         evidence: str | Mapping[str, object],
     ) -> ProgressResult:
-        _validate_context(ctx, GRANT_PROGRESS_WRITE)
+        return self._record_progress(ctx, evidence=evidence)
+
+    def _record_progress(
+        self,
+        ctx: PrincipalContext,
+        *,
+        evidence: str | Mapping[str, object],
+        before_write: Callable[[sqlite3.Cursor], None] | None = None,
+    ) -> ProgressResult:
+        _validate_context(ctx)
         digest = _validate_evidence(evidence)
+        dedup_key = _compute_progress_dedup_key(ctx.principal_id, digest)
         scope = ctx.scope
         now = self._clock.now()
 
         with self._store.transaction(write=True) as cur:
+            if before_write is not None:
+                before_write(cur)
             task = self._load_task_row(
                 cur,
                 board_id=scope.board_id,
@@ -2386,7 +3026,7 @@ class OfflineHandoffService:
                 WHERE board_id = ? AND tenant_id = ? AND task_id = ?
                   AND manual_run_id = ? AND evidence_digest = ?
                 """,
-                (scope.board_id, scope.tenant_id, scope.task_id, scope.manual_run_id, digest),
+                (scope.board_id, scope.tenant_id, scope.task_id, scope.manual_run_id, dedup_key),
             ).fetchone()
             if dup is not None:
                 return ProgressResult(
@@ -2409,7 +3049,7 @@ class OfflineHandoffService:
                     scope.tenant_id,
                     scope.task_id,
                     scope.manual_run_id,
-                    digest,
+                    dedup_key,
                     now,
                 ),
             )
@@ -2436,7 +3076,7 @@ class OfflineHandoffService:
         *,
         summary: str,
     ) -> SyntheticInspection:
-        _validate_context(ctx, GRANT_HEARTBEAT_WRITE)
+        _validate_context(ctx)
         safe_summary = _validate_safe_text(summary, "summary", max_len=MAX_SUMMARY_LEN)
         scope = ctx.scope
         now = self._clock.now()
@@ -2467,14 +3107,13 @@ class OfflineHandoffService:
             self._record_issued_inspection(inspection)
             return inspection
 
-    def record_manual_heartbeat(
-        self,
+    @staticmethod
+    def _validate_heartbeat_inspection(
         ctx: PrincipalContext,
+        inspection: object,
         *,
-        inspection: SyntheticInspection | None = None,
-        note: str = "alive",
-    ) -> HeartbeatResult:
-        _validate_context(ctx, GRANT_HEARTBEAT_WRITE)
+        now: int,
+    ) -> SyntheticInspection:
         if not isinstance(inspection, SyntheticInspection):
             raise ValidationError(
                 "explicit synthetic inspection is required before manual heartbeat"
@@ -2487,9 +3126,7 @@ class OfflineHandoffService:
         _require_strict_nonneg_int(inspection.inspected_at, "inspected_at")
         _validate_identifier(inspection.task_status, "task_status")
         _require_strict_nonneg_int(inspection.progress_seq, "progress_seq")
-        _validate_safe_text(note, "note", max_len=256)
         scope = ctx.scope
-        now = self._clock.now()
         if inspection.inspector_id != ctx.principal_id:
             raise AuthorizationError("inspection actor does not match heartbeat actor")
         if (
@@ -2502,8 +3139,43 @@ class OfflineHandoffService:
             raise StaleRunError("inspection manual_run_id does not match heartbeat scope")
         if inspection.inspected_at > now:
             raise ValidationError("inspection timestamp cannot be in the future")
+        return inspection
+
+    def record_manual_heartbeat(
+        self,
+        ctx: PrincipalContext,
+        *,
+        inspection: SyntheticInspection | None = None,
+        note: str = "alive",
+    ) -> HeartbeatResult:
+        return self._record_manual_heartbeat(
+            ctx,
+            inspection=inspection,
+            note=note,
+        )
+
+    def _record_manual_heartbeat(
+        self,
+        ctx: PrincipalContext,
+        *,
+        inspection: SyntheticInspection | None = None,
+        inspection_resolver: Callable[[], SyntheticInspection | None] | None = None,
+        note: str = "alive",
+        before_write: Callable[[sqlite3.Cursor], None] | None = None,
+    ) -> HeartbeatResult:
+        _validate_context(ctx)
+        scope = ctx.scope
+        now = self._clock.now()
+        validated_inspection: SyntheticInspection | None = None
+        if inspection_resolver is None:
+            validated_inspection = self._validate_heartbeat_inspection(
+                ctx, inspection, now=now
+            )
+        _validate_safe_text(note, "note", max_len=256)
 
         with self._store.transaction(write=True) as cur:
+            if before_write is not None:
+                before_write(cur)
             task = self._load_task_row(
                 cur,
                 board_id=scope.board_id,
@@ -2516,15 +3188,20 @@ class OfflineHandoffService:
                 raise StaleRunError("manual_run_id does not match current task run")
             if task["owner_id"] != ctx.principal_id:
                 raise AuthorizationError("only current task owner may record manual heartbeat")
+            if inspection_resolver is not None:
+                validated_inspection = self._validate_heartbeat_inspection(
+                    ctx, inspection_resolver(), now=now
+                )
+            assert validated_inspection is not None
             if not self._has_issued_inspection(
-                inspection, actor_id=ctx.principal_id, scope=scope
+                validated_inspection, actor_id=ctx.principal_id, scope=scope
             ):
                 raise ValidationError(
                     "manual heartbeat requires a synthetic inspection issued by this service for this actor and scope"
                 )
             if (
-                inspection.progress_seq != task["progress_seq"]
-                or inspection.task_status != task["status"]
+                validated_inspection.progress_seq != task["progress_seq"]
+                or validated_inspection.task_status != task["status"]
             ):
                 raise ValidationError(
                     "stale synthetic inspection does not match current task state"
@@ -2547,5 +3224,5 @@ class OfflineHandoffService:
                 last_progress_at=task["last_progress_at"],
                 advances_progress=False,
                 implies_ack=False,
-                inspected_at=inspection.inspected_at,
+                inspected_at=validated_inspection.inspected_at,
             )

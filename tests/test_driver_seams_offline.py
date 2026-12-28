@@ -16,7 +16,6 @@ Covers (stdlib Python only, synthetic profiles/clock, isolated TMPDIR):
     total_changes unchanged, ordered by (tenant_id, task_id), other boards excluded.
   * test_list_pending_sent_handoffs_is_grant_checked_read_only:
     ACK-only recipient refused, persona/stale-run/non-owner refused, send and
-    reminder_scan grants allowed, acked and stale-run handoffs excluded,
     ordered by handoff_id, zero rows written (no sender_scan_state, no attempt).
 """
 
@@ -273,9 +272,9 @@ class DriverSeamsOfflineTests(unittest.TestCase):
                 self.assertEqual(len(res["cards"]), 2)
                 self.assertEqual(len(ledger.reserve_calls), 2)
 
-                # Reserve calls keep using the scan's now_ts, not fresh_now.
+                # Each reserve call uses fresh_now at the time of its reservation.
                 self.assertEqual(ledger.reserve_calls[0][2], scan_start)
-                self.assertEqual(ledger.reserve_calls[1][2], scan_start)
+                self.assertEqual(ledger.reserve_calls[1][2], scan_start + elapsed)
 
                 if not expect_renew:
                     self.assertEqual(
@@ -343,7 +342,6 @@ class DriverSeamsOfflineTests(unittest.TestCase):
             send_ctx = handoff.PrincipalContext(
                 principal_id=OWNER_A,
                 scope=scope,
-                grants=frozenset({handoff.GRANT_HANDOFF_SEND}),
             )
             svc.create_handoff(
                 send_ctx,
@@ -360,7 +358,6 @@ class DriverSeamsOfflineTests(unittest.TestCase):
             scan_ctx = handoff.PrincipalContext(
                 principal_id=OWNER_A,
                 scope=scope,
-                grants=frozenset({handoff.GRANT_REMINDER_SCAN}),
             )
             h1_rt = watchdog.OfflineH1Runtime(
                 service=svc,
@@ -603,16 +600,16 @@ class DriverSeamsOfflineTests(unittest.TestCase):
 
         # Insert out of order across multiple tenants and boards.
         store.sync_task_state(
-            BOARD_MAIN, TENANT_B, TASK_2, 2, OWNER_A, "running", None, None, (RECIP_A,)
+            BOARD_MAIN, TENANT_B, TASK_2, 2, OWNER_A, "running", None, None
         )
         store.sync_task_state(
-            BOARD_OTHER, TENANT_A, TASK_1, 9, OWNER_B, "running", None, None, (RECIP_B,)
+            BOARD_OTHER, TENANT_A, TASK_1, 9, OWNER_B, "running", None, None
         )
         store.sync_task_state(
-            BOARD_MAIN, TENANT_A, TASK_3, 4, OWNER_A, "paused", None, "waiting_review", ()
+            BOARD_MAIN, TENANT_A, TASK_3, 4, OWNER_A, "paused", None, "waiting_review"
         )
         store.sync_task_state(
-            BOARD_MAIN, TENANT_A, TASK_1, 1, OWNER_A, "running", None, None, (RECIP_A,)
+            BOARD_MAIN, TENANT_A, TASK_1, 1, OWNER_A, "running", None, None
         )
 
         changes_before = store._conn.total_changes
@@ -639,7 +636,7 @@ class DriverSeamsOfflineTests(unittest.TestCase):
         self.assertEqual(store._conn.total_changes, changes_before)
 
     def test_list_pending_sent_handoffs_is_grant_checked_read_only(self) -> None:
-        """OfflineHandoffService.list_pending_sent_handoffs(ctx) grant-checked & read-only."""
+        """OfflineHandoffService.list_pending_sent_handoffs(ctx) owner/scope-checked & read-only."""
         store = self._open_handoff_store("d4_pending_sent.sqlite3")
         clock = handoff.SyntheticClock(BASE_TS)
         svc = handoff.OfflineHandoffService(store, clock)
@@ -660,7 +657,6 @@ class DriverSeamsOfflineTests(unittest.TestCase):
         send_ctx_r1 = handoff.PrincipalContext(
             principal_id=OWNER_A,
             scope=scope_r1,
-            grants=frozenset({handoff.GRANT_HANDOFF_SEND}),
         )
         # Create a stale-run handoff on run 1.
         stale_res = svc.create_handoff(
@@ -688,17 +684,14 @@ class DriverSeamsOfflineTests(unittest.TestCase):
         send_ctx_r2 = handoff.PrincipalContext(
             principal_id=OWNER_A,
             scope=scope_r2,
-            grants=frozenset({handoff.GRANT_HANDOFF_SEND}),
         )
         scan_ctx_r2 = handoff.PrincipalContext(
             principal_id=OWNER_A,
             scope=scope_r2,
-            grants=frozenset({handoff.GRANT_REMINDER_SCAN}),
         )
         ack_ctx_r2 = handoff.PrincipalContext(
             principal_id=RECIP_A,
             scope=scope_r2,
-            grants=frozenset({handoff.GRANT_HANDOFF_ACK}),
         )
 
         # Create 3 handoffs on run 2: h_a (pending), h_b (acked), h_c (pending).
@@ -756,24 +749,14 @@ class DriverSeamsOfflineTests(unittest.TestCase):
             "SELECT COUNT(*) FROM sender_retry_attempts"
         ).fetchone()[0]
 
-        # ACK-only recipient principal is refused.
+        # Non-owner recipient principal is refused.
         with self.assertRaises(handoff.AuthorizationError):
             svc.list_pending_sent_handoffs(ack_ctx_r2)
-
-        # Even owner with ACK-only grant is refused.
-        owner_ack_only = handoff.PrincipalContext(
-            principal_id=OWNER_A,
-            scope=scope_r2,
-            grants=frozenset({handoff.GRANT_HANDOFF_ACK}),
-        )
-        with self.assertRaises(handoff.AuthorizationError):
-            svc.list_pending_sent_handoffs(owner_ack_only)
 
         # Registered persona principal is refused.
         persona_ctx = handoff.PrincipalContext(
             principal_id=PERSONA_1,
             scope=scope_r2,
-            grants=frozenset({handoff.GRANT_REMINDER_SCAN}),
         )
         with self.assertRaises(handoff.ValidationError):
             svc.list_pending_sent_handoffs(persona_ctx)
@@ -782,16 +765,15 @@ class DriverSeamsOfflineTests(unittest.TestCase):
         with self.assertRaises(handoff.StaleRunError):
             svc.list_pending_sent_handoffs(send_ctx_r1)
 
-        # Non-owner principal with reminder_scan grant is refused.
+        # Non-owner principal is refused.
         non_owner_ctx = handoff.PrincipalContext(
             principal_id=OWNER_B,
             scope=scope_r2,
-            grants=frozenset({handoff.GRANT_REMINDER_SCAN}),
         )
         with self.assertRaises(handoff.AuthorizationError):
             svc.list_pending_sent_handoffs(non_owner_ctx)
 
-        # Both GRANT_HANDOFF_SEND and GRANT_REMINDER_SCAN succeed and return identical ordered tuples.
+        # Current owner succeeds and returns deterministic ordered tuples.
         expected_ids = sorted([h_a.handoff_id, h_c.handoff_id])
         res_scan = svc.list_pending_sent_handoffs(scan_ctx_r2)
         res_send = svc.list_pending_sent_handoffs(send_ctx_r2)

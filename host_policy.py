@@ -1,7 +1,7 @@
-"""Host-adapter policy loader, scope verification, principal/grants, and orchestrator resolver.
+"""Host-adapter policy loader, scope verification, principal binding, and orchestrator resolver.
 
-Implements host policy, scoping, principal grants, and board orchestrator resolution without
-per-profile env-pin assumptions:
+Implements host policy, scoping, principal resolution, and board orchestrator resolution without
+per-profile env-pin assumptions or plugin-owned permission management:
 - Scope verification (scope_ok 1-5): owner captured at register and re-verified via ctx.sdk_profiles()[1]
   (PluginHomeMoved -> scope_owner_unresolved), ambient == owner (scope_ambient_mismatch),
   served_profiles in PROCESS home's gateway_state.json (scope_owner_not_served),
@@ -9,12 +9,12 @@ per-profile env-pin assumptions:
   (scope_profile_mismatch).
 - Policy loader: reads via ctx.get_config("policy") only while ambient scope matches owner;
   validates version == 2, unique (board, tenant), non-'default' boards, non-null tenant when
-  activity_tools or H1 is used, named h1_recipients, self_delivery.origin validation, and refuses
-  retired keys; absent or invalid policy keeps unqualified_binding.
-- Principal & grants: principal_id = owner only while scope_ok holds, derived strictly from
-  profile home (never profile env pins), rejecting 'custom', granting {handoff:send, task:progress,
-  task:heartbeat} for card assignee == owner and {handoff:ack} for owner in h1_recipients, and
-  refusing null tenant with tenant_required.
+  activity_tools is enabled, self_delivery.origin validation, and refuses retired keys
+  (including h1_recipients); absent or invalid policy keeps unqualified_binding.
+- Principal binding: principal_id = owner only while scope_ok holds, derived strictly from
+  profile home (never profile env pins), rejecting 'custom', refusing null tenant with
+  tenant_required, and keeping activity_tools opt-in and host access boundaries intact without
+  plugin-owned ACL/grants/allowlist policy.
 - BoardOrchestratorResolver: pure function over one in-memory root mapping with injected
   board_exists, profile_exists, and served_profiles, plus a builder bound to load_root_config().
   Whole-section void for unknown/invalid/'default'/deleted board slugs or non-mapping
@@ -78,11 +78,11 @@ _RETIRED_EXACT_KEYS = frozenset(
         "trusted_peers",
         "orchestrator",
         "orchestrator_profile",
+        "h1_recipients",
     }
 )
-_RESERVED_RECIPIENT_TOKENS = frozenset({"custom", "self", "any", "all", "*"})
 _ALLOWED_POLICY_KEYS = frozenset({"version", "boards", "self_delivery"})
-_ALLOWED_BOARD_POLICY_KEYS = frozenset({"board", "tenant", "h1_recipients", "activity_tools"})
+_ALLOWED_BOARD_POLICY_KEYS = frozenset({"board", "tenant", "activity_tools"})
 _ALLOWED_SELF_DELIVERY_KEYS = frozenset({"origin"})
 _ALLOWED_ORIGIN_KEYS = frozenset(
     {
@@ -120,7 +120,6 @@ class SelfDeliveryConfig:
 class BoardPolicy:
     board: str
     tenant: str | None
-    h1_recipients: tuple[str, ...]
     activity_tools: bool
 
 
@@ -489,16 +488,6 @@ def _invalid_policy(reason: str, detail: str | None = None) -> PolicyLoadResult:
     )
 
 
-def _validate_named_recipient(raw: object) -> str | None:
-    if type(raw) is not str or not raw.strip():
-        return None
-    stripped = raw.strip()
-    low = stripped.lower()
-    if low in _RESERVED_RECIPIENT_TOKENS or low.startswith("persona:") or low.startswith("persona-"):
-        return None
-    return _validate_profile_id(stripped)
-
-
 def _validate_self_delivery(raw: Any, *, owner: str) -> tuple[SelfDeliveryConfig | None, str | None, str | None]:
     if raw is None:
         return (None, None, None)
@@ -621,26 +610,7 @@ def validate_policy(raw: Any, *, owner: str) -> PolicyLoadResult:
                 f"boards[{idx}].activity_tools_not_bool:{raw_act!r}",
             )
 
-        raw_recips = entry.get("h1_recipients", ())
-        if raw_recips is None:
-            raw_recips = ()
-        if not isinstance(raw_recips, (list, tuple)):
-            return _invalid_policy(
-                "policy_invalid",
-                f"boards[{idx}].h1_recipients_not_list",
-            )
-        recips: list[str] = []
-        for ridx, ritem in enumerate(raw_recips):
-            clean_recip = _validate_named_recipient(ritem)
-            if clean_recip is None:
-                return _invalid_policy(
-                    "policy_invalid",
-                    f"boards[{idx}].h1_recipients[{ridx}]_invalid:{ritem!r}",
-                )
-            if clean_recip not in recips:
-                recips.append(clean_recip)
-
-        if (raw_act or len(recips) > 0) and tenant is None:
+        if raw_act and tenant is None:
             return _invalid_policy(
                 "tenant_required",
                 f"boards[{idx}]({board_slug})_requires_non_null_tenant",
@@ -658,7 +628,6 @@ def validate_policy(raw: Any, *, owner: str) -> PolicyLoadResult:
             BoardPolicy(
                 board=board_slug,
                 tenant=tenant,
-                h1_recipients=tuple(recips),
                 activity_tools=raw_act,
             )
         )
@@ -720,6 +689,321 @@ def load_policy(
     return validate_policy(raw, owner=sres.owner)
 
 
+@dataclass(frozen=True)
+class _ResolvedCardAuth:
+    resolution: PrincipalResolution
+    board_policy: BoardPolicy | None = None
+    snapshot: card_predicate.CardSnapshot | None = None
+    tenant: str | None = None
+
+
+def _resolve_card_auth(
+    scope: PluginScope,
+    policy: HostPolicy | None,
+    *,
+    board: str,
+    task_id: str,
+    run_id: int,
+    snapshot_revalidator: Callable[[str, str | None, str], card_predicate.CardSnapshot | None] | None = None,
+    at_register: bool = False,
+    raise_on_revalidator_error: bool = False,
+) -> _ResolvedCardAuth:
+    """Shared scope/policy/snapshot/grant resolution for principal, service, and inspection."""
+    sres = scope_ok(scope, at_register=at_register, check_session=True)
+    if not sres.ok or sres.owner is None:
+        return _ResolvedCardAuth(
+            resolution=PrincipalResolution(
+                ok=False,
+                principal=None,
+                code="unqualified_binding",
+                reason=sres.reason,
+                detail=sres.detail,
+            )
+        )
+    owner = sres.owner
+
+    if not isinstance(policy, HostPolicy) or policy.owner != owner:
+        return _ResolvedCardAuth(
+            resolution=PrincipalResolution(
+                ok=False,
+                principal=None,
+                code="unqualified_binding",
+                reason="policy_absent_or_mismatched",
+            )
+        )
+
+    clean_board = _validate_board_slug(board)
+    if clean_board is None:
+        return _ResolvedCardAuth(
+            resolution=PrincipalResolution(
+                ok=False,
+                principal=None,
+                code="unqualified_binding",
+                reason="invalid_board",
+            )
+        )
+    if type(task_id) is not str or not card_predicate.TASK_ID_RE.fullmatch(task_id):
+        return _ResolvedCardAuth(
+            resolution=PrincipalResolution(
+                ok=False,
+                principal=None,
+                code="unqualified_binding",
+                reason="invalid_task_id",
+            )
+        )
+    if type(run_id) is not int or run_id <= 0:
+        return _ResolvedCardAuth(
+            resolution=PrincipalResolution(
+                ok=False,
+                principal=None,
+                code="unqualified_binding",
+                reason="invalid_run_id",
+            )
+        )
+
+    board_entries = policy.entries_for_board(clean_board)
+    if not board_entries:
+        return _ResolvedCardAuth(
+            resolution=PrincipalResolution(
+                ok=False,
+                principal=None,
+                code="unqualified_binding",
+                reason="board_not_approved",
+            )
+        )
+    if all(entry.tenant is None for entry in board_entries):
+        return _ResolvedCardAuth(
+            resolution=PrincipalResolution(
+                ok=False,
+                principal=None,
+                code="tenant_required",
+                reason="tenant_required",
+                detail="policy_tenant_null",
+            )
+        )
+
+    query_tenant = board_entries[0].tenant if len(board_entries) == 1 else None
+    revalidator = host_board.revalidate_card_snapshot if snapshot_revalidator is None else snapshot_revalidator
+    try:
+        snap = revalidator(clean_board, query_tenant, task_id)
+    except Exception as exc:
+        if raise_on_revalidator_error:
+            raise handoff.HandoffError(
+                f"Board snapshot unavailable for {clean_board!r}: {exc}",
+                code="storage_unavailable",
+            ) from exc
+        return _ResolvedCardAuth(
+            resolution=PrincipalResolution(
+                ok=False,
+                principal=None,
+                code="unqualified_binding",
+                reason="snapshot_unavailable",
+                detail=f"{type(exc).__name__}:{exc}",
+            )
+        )
+
+    if snap is None or not isinstance(snap, card_predicate.CardSnapshot):
+        return _ResolvedCardAuth(
+            resolution=PrincipalResolution(
+                ok=False,
+                principal=None,
+                code="unqualified_binding",
+                reason="task_not_found",
+            )
+        )
+    if snap.board_archived:
+        return _ResolvedCardAuth(
+            resolution=PrincipalResolution(
+                ok=False,
+                principal=None,
+                code="unqualified_binding",
+                reason="board_archived",
+            )
+        )
+    if snap.board_identity != clean_board or snap.task.id != task_id:
+        return _ResolvedCardAuth(
+            resolution=PrincipalResolution(
+                ok=False,
+                principal=None,
+                code="unqualified_binding",
+                reason="scope_mismatch",
+            )
+        )
+
+    card_tenant = snap.task.tenant
+    if card_tenant is None or (type(card_tenant) is str and not card_tenant.strip()):
+        return _ResolvedCardAuth(
+            resolution=PrincipalResolution(
+                ok=False,
+                principal=None,
+                code="tenant_required",
+                reason="tenant_required",
+                detail="card_tenant_null",
+            )
+        )
+    if type(card_tenant) is not str:
+        return _ResolvedCardAuth(
+            resolution=PrincipalResolution(
+                ok=False,
+                principal=None,
+                code="tenant_required",
+                reason="tenant_required",
+                detail="card_tenant_non_string",
+            )
+        )
+    if snap.tenant is not None and snap.tenant != card_tenant:
+        return _ResolvedCardAuth(
+            resolution=PrincipalResolution(
+                ok=False,
+                principal=None,
+                code="unqualified_binding",
+                reason="tenant_mismatch",
+            ),
+            snapshot=snap,
+            tenant=card_tenant,
+        )
+    if query_tenant is not None and card_tenant != query_tenant:
+        return _ResolvedCardAuth(
+            resolution=PrincipalResolution(
+                ok=False,
+                principal=None,
+                code="unqualified_binding",
+                reason="tenant_mismatch",
+            ),
+            snapshot=snap,
+            tenant=card_tenant,
+        )
+
+    board_policy = policy.find_board_entry(clean_board, card_tenant)
+    if board_policy is None:
+        return _ResolvedCardAuth(
+            resolution=PrincipalResolution(
+                ok=False,
+                principal=None,
+                code="unqualified_binding",
+                reason="scope_not_approved",
+                detail=f"unapproved_pair:({clean_board},{card_tenant})",
+            ),
+            snapshot=snap,
+            tenant=card_tenant,
+        )
+    if board_policy.tenant is None or board_policy.tenant != card_tenant:
+        return _ResolvedCardAuth(
+            resolution=PrincipalResolution(
+                ok=False,
+                principal=None,
+                code="tenant_required",
+                reason="tenant_required",
+            ),
+            board_policy=board_policy,
+            snapshot=snap,
+            tenant=card_tenant,
+        )
+
+    if snap.task.current_run_id != run_id or snap.task.status not in ("running", "in_progress"):
+        return _ResolvedCardAuth(
+            resolution=PrincipalResolution(
+                ok=False,
+                principal=None,
+                code="unqualified_binding",
+                reason="stale_run",
+            ),
+            board_policy=board_policy,
+            snapshot=snap,
+            tenant=card_tenant,
+        )
+    active_run = next((r for r in snap.runs if r.id == run_id), None)
+    if active_run is None or active_run.status != "running" or active_run.ended_at is not None:
+        return _ResolvedCardAuth(
+            resolution=PrincipalResolution(
+                ok=False,
+                principal=None,
+                code="unqualified_binding",
+                reason="run_not_open",
+            ),
+            board_policy=board_policy,
+            snapshot=snap,
+            tenant=card_tenant,
+        )
+
+    principal = handoff.PrincipalContext(
+        principal_id=owner,
+        scope=handoff.Scope(
+            board_id=clean_board,
+            tenant_id=card_tenant,
+            task_id=task_id,
+            manual_run_id=run_id,
+        ),
+        persona_id=None,
+    )
+    return _ResolvedCardAuth(
+        resolution=PrincipalResolution(
+            ok=True,
+            principal=principal,
+            code="ok",
+            reason="ok",
+        ),
+        board_policy=board_policy,
+        snapshot=snap,
+        tenant=card_tenant,
+    )
+
+
+def _enforce_bound_card_auth(
+    auth: _ResolvedCardAuth,
+    *,
+    expected_bound: handoff.PrincipalContext | None,
+    operation: str | None,
+) -> tuple[BoardPolicy, card_predicate.CardSnapshot, str] | None:
+    """Enforce consistent trusted tenant/scope/principal, activity opt-in, and task-owner integrity."""
+    res = auth.resolution
+    if res.code == "tenant_required":
+        raise handoff.HandoffError(
+            "Non-null tenant is required for H1/activity operations",
+            code="tenant_required",
+        )
+    if (
+        expected_bound is not None
+        and auth.tenant is not None
+        and auth.tenant != expected_bound.scope.tenant_id
+    ):
+        raise handoff.ScopeMismatchError(
+            "Trusted card tenant changed during operation resolution"
+        )
+    if (
+        not res.ok
+        or res.principal is None
+        or auth.board_policy is None
+        or auth.snapshot is None
+        or auth.tenant is None
+    ):
+        return None
+    principal = res.principal
+    if expected_bound is not None:
+        if principal.principal_id != expected_bound.principal_id:
+            return None
+        if principal.scope != expected_bound.scope:
+            raise handoff.ScopeMismatchError(
+                "Trusted card scope changed during operation resolution"
+            )
+    if operation in (watchdog.OP_PROGRESS, watchdog.OP_MANUAL_HEARTBEAT):
+        if not auth.board_policy.activity_tools:
+            raise handoff.AuthorizationError(
+                "Activity tools are not enabled for this board/tenant"
+            )
+    if operation in (
+        watchdog.OP_HANDOFF_SEND,
+        watchdog.OP_PROGRESS,
+        watchdog.OP_MANUAL_HEARTBEAT,
+    ):
+        assignee_norm = _validate_profile_id(auth.snapshot.task.assignee)
+        if assignee_norm is None or assignee_norm != principal.principal_id:
+            raise handoff.AuthorizationError(
+                "Only current task assignee may perform this operation"
+            )
+    return (auth.board_policy, auth.snapshot, auth.tenant)
+
+
 def resolve_principal_for(
     scope: PluginScope,
     policy: HostPolicy | None,
@@ -731,182 +1015,16 @@ def resolve_principal_for(
     at_register: bool = False,
 ) -> PrincipalResolution:
     """Resolve scoped PrincipalContext for (board, task_id, run_id)."""
-    sres = scope_ok(scope, at_register=at_register, check_session=True)
-    if not sres.ok or sres.owner is None:
-        return PrincipalResolution(
-            ok=False,
-            principal=None,
-            code="unqualified_binding",
-            reason=sres.reason,
-            detail=sres.detail,
-        )
-    owner = sres.owner
-
-    if not isinstance(policy, HostPolicy) or policy.owner != owner:
-        return PrincipalResolution(
-            ok=False,
-            principal=None,
-            code="unqualified_binding",
-            reason="policy_absent_or_mismatched",
-        )
-
-    clean_board = _validate_board_slug(board)
-    if clean_board is None:
-        return PrincipalResolution(
-            ok=False,
-            principal=None,
-            code="unqualified_binding",
-            reason="invalid_board",
-        )
-    if type(task_id) is not str or not card_predicate.TASK_ID_RE.fullmatch(task_id):
-        return PrincipalResolution(
-            ok=False,
-            principal=None,
-            code="unqualified_binding",
-            reason="invalid_task_id",
-        )
-    if type(run_id) is not int or run_id <= 0:
-        return PrincipalResolution(
-            ok=False,
-            principal=None,
-            code="unqualified_binding",
-            reason="invalid_run_id",
-        )
-
-    board_entries = policy.entries_for_board(clean_board)
-    if not board_entries:
-        return PrincipalResolution(
-            ok=False,
-            principal=None,
-            code="unqualified_binding",
-            reason="board_not_approved",
-        )
-    if all(entry.tenant is None for entry in board_entries):
-        return PrincipalResolution(
-            ok=False,
-            principal=None,
-            code="tenant_required",
-            reason="tenant_required",
-            detail="policy_tenant_null",
-        )
-
-    query_tenant = board_entries[0].tenant if len(board_entries) == 1 else None
-    revalidator = host_board.revalidate_card_snapshot if snapshot_revalidator is None else snapshot_revalidator
-    try:
-        snap = revalidator(clean_board, query_tenant, task_id)
-    except Exception as exc:
-        return PrincipalResolution(
-            ok=False,
-            principal=None,
-            code="unqualified_binding",
-            reason="snapshot_unavailable",
-            detail=f"{type(exc).__name__}:{exc}",
-        )
-
-    if snap is None or not isinstance(snap, card_predicate.CardSnapshot):
-        return PrincipalResolution(
-            ok=False,
-            principal=None,
-            code="unqualified_binding",
-            reason="task_not_found",
-        )
-    if snap.board_archived:
-        return PrincipalResolution(
-            ok=False,
-            principal=None,
-            code="unqualified_binding",
-            reason="board_archived",
-        )
-
-    card_tenant = snap.task.tenant
-    if card_tenant is None or (type(card_tenant) is str and not card_tenant.strip()):
-        return PrincipalResolution(
-            ok=False,
-            principal=None,
-            code="tenant_required",
-            reason="tenant_required",
-            detail="card_tenant_null",
-        )
-    if type(card_tenant) is not str:
-        return PrincipalResolution(
-            ok=False,
-            principal=None,
-            code="tenant_required",
-            reason="tenant_required",
-            detail="card_tenant_non_string",
-        )
-
-    board_policy = policy.find_board_entry(clean_board, card_tenant)
-    if board_policy is None:
-        return PrincipalResolution(
-            ok=False,
-            principal=None,
-            code="unqualified_binding",
-            reason="scope_not_approved",
-            detail=f"unapproved_pair:({clean_board},{card_tenant})",
-        )
-    if board_policy.tenant is None:
-        return PrincipalResolution(
-            ok=False,
-            principal=None,
-            code="tenant_required",
-            reason="tenant_required",
-        )
-
-    if snap.task.current_run_id != run_id or snap.task.status not in ("running", "in_progress"):
-        return PrincipalResolution(
-            ok=False,
-            principal=None,
-            code="unqualified_binding",
-            reason="stale_run",
-        )
-    active_run = next((r for r in snap.runs if r.id == run_id), None)
-    if active_run is None or active_run.status != "running" or active_run.ended_at is not None:
-        return PrincipalResolution(
-            ok=False,
-            principal=None,
-            code="unqualified_binding",
-            reason="run_not_open",
-        )
-
-    grants: set[str] = set()
-    assignee_norm = _validate_profile_id(snap.task.assignee)
-    if assignee_norm is not None and assignee_norm == owner:
-        grants.update(
-            {
-                handoff.GRANT_HANDOFF_SEND,
-                handoff.GRANT_PROGRESS_WRITE,
-                handoff.GRANT_HEARTBEAT_WRITE,
-            }
-        )
-    if owner in board_policy.h1_recipients:
-        grants.add(handoff.GRANT_HANDOFF_ACK)
-
-    if not grants:
-        return PrincipalResolution(
-            ok=False,
-            principal=None,
-            code="unqualified_binding",
-            reason="no_grants",
-        )
-
-    principal = handoff.PrincipalContext(
-        principal_id=owner,
-        scope=handoff.Scope(
-            board_id=clean_board,
-            tenant_id=card_tenant,
-            task_id=task_id,
-            manual_run_id=run_id,
-        ),
-        grants=frozenset(grants),
-        persona_id=None,
-    )
-    return PrincipalResolution(
-        ok=True,
-        principal=principal,
-        code="ok",
-        reason="ok",
-    )
+    return _resolve_card_auth(
+        scope,
+        policy,
+        board=board,
+        task_id=task_id,
+        run_id=run_id,
+        snapshot_revalidator=snapshot_revalidator,
+        at_register=at_register,
+        raise_on_revalidator_error=False,
+    ).resolution
 
 
 def build_host_h1_runtime(
@@ -948,13 +1066,104 @@ def build_host_h1_runtime(
             )
         return None
 
-    return watchdog.OfflineH1Runtime(
+    runtime = watchdog.OfflineH1Runtime(
         service=service,
         scoped_service_resolver=scoped_service_resolver,
         scoped_principal_resolver=_scoped_resolver,
         inspection_resolver=inspection_resolver,
         scoped_inspection_resolver=scoped_inspection_resolver,
     )
+
+    if (
+        service is not None
+        or scoped_service_resolver is not None
+        or scoped_inspection_resolver is not None
+    ):
+        def _revalidate_bound(bound: handoff.PrincipalContext, operation: str) -> bool:
+            pol_res = loader()
+            if not pol_res.ok or pol_res.policy is None:
+                return False
+            auth = _resolve_card_auth(
+                scope,
+                pol_res.policy,
+                board=bound.scope.board_id,
+                task_id=bound.scope.task_id,
+                run_id=bound.scope.manual_run_id,
+                snapshot_revalidator=snapshot_revalidator,
+                raise_on_revalidator_error=False,
+            )
+            return (
+                _enforce_bound_card_auth(
+                    auth,
+                    expected_bound=bound,
+                    operation=operation,
+                )
+                is not None
+            )
+
+        bound_svc: Callable[[handoff.PrincipalContext, str], handoff.OfflineHandoffService | None] | None = None
+        if scoped_service_resolver is not None:
+            def _bound_svc(
+                bound: handoff.PrincipalContext, operation: str
+            ) -> handoff.OfflineHandoffService | None:
+                if not _revalidate_bound(bound, operation):
+                    return None
+                return scoped_service_resolver(
+                    bound.scope.board_id,
+                    bound.scope.task_id,
+                    bound.scope.manual_run_id,
+                )
+            bound_svc = _bound_svc
+
+        bound_insp: Callable[[handoff.PrincipalContext, str], handoff.SyntheticInspection | None] | None = None
+        verified_insp: Callable[[handoff.PrincipalContext, str], handoff.SyntheticInspection | None] | None = None
+        if scoped_inspection_resolver is not None:
+            def _bound_insp(
+                bound: handoff.PrincipalContext, operation: str
+            ) -> handoff.SyntheticInspection | None:
+                if not _revalidate_bound(bound, operation):
+                    raise handoff.HandoffError(
+                        "Qualified bound inspection context is unavailable",
+                        code="unqualified_binding",
+                    )
+                return scoped_inspection_resolver(
+                    bound.scope.board_id,
+                    bound.scope.task_id,
+                    bound.scope.manual_run_id,
+                )
+            bound_insp = _bound_insp
+
+            def _verified_insp(
+                bound: handoff.PrincipalContext, operation: str
+            ) -> handoff.SyntheticInspection | None:
+                del operation
+                return scoped_inspection_resolver(
+                    bound.scope.board_id,
+                    bound.scope.task_id,
+                    bound.scope.manual_run_id,
+                )
+            verified_insp = _verified_insp
+
+        def _bound_write_preparer(
+            bound: handoff.PrincipalContext, operation: str
+        ) -> Callable[[Any], None]:
+            def _prepare(cur: Any) -> None:
+                del cur
+                if not _revalidate_bound(bound, operation):
+                    raise handoff.HandoffError(
+                        "Qualified persistent H1 storage service is unavailable",
+                        code="unqualified_binding",
+                    )
+            return _prepare
+
+        runtime._set_bound_resolvers(
+            bound_service_resolver=bound_svc,
+            bound_inspection_resolver=bound_insp,
+            bound_write_preparer=_bound_write_preparer,
+            verified_inspection_consumer=verified_insp,
+        )
+
+    return runtime
 
 
 def has_read_error(mapping: Any) -> bool:

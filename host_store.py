@@ -717,6 +717,34 @@ def _user_tables(conn: sqlite3.Connection) -> set[str]:
     return {str(r[0]) for r in rows}
 
 
+@contextmanager
+def _atomic_bootstrap_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Cursor]:
+    """Run pristine metadata + DDL bootstrap inside a single atomic SQLite transaction."""
+    old_iso = conn.isolation_level
+    conn.isolation_level = None
+    started = False
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        started = True
+        cur = conn.cursor()
+        try:
+            yield cur
+            conn.execute("COMMIT")
+            started = False
+        finally:
+            cur.close()
+    except BaseException:
+        if started:
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        raise
+    finally:
+        conn.isolation_level = old_iso
+
+
 def _bootstrap_or_verify_ledger(
     conn: sqlite3.Connection, ident: BoardIdentity
 ) -> episode_ledger.EpisodeLedger:
@@ -731,25 +759,30 @@ def _bootstrap_or_verify_ledger(
 
     if not tables:
         try:
-            conn.execute(
-                """
-                CREATE TABLE kmw_board_meta (
-                    singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
-                    schema_version INTEGER NOT NULL,
-                    slug TEXT NOT NULL,
-                    board_created_at INTEGER NOT NULL
+            with _atomic_bootstrap_tx(conn) as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE kmw_board_meta (
+                        singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                        schema_version INTEGER NOT NULL,
+                        slug TEXT NOT NULL,
+                        board_created_at INTEGER NOT NULL
+                    )
+                    """
                 )
-                """
-            )
-            conn.execute(
-                "INSERT INTO kmw_board_meta (singleton_id, schema_version, slug, board_created_at) "
-                "VALUES (1, ?, ?, ?)",
-                (SCHEMA_VERSION, ident.slug, ident.board_created_at),
-            )
-            conn.commit()
-        except sqlite3.Error as exc:
-            if conn.in_transaction:
-                conn.rollback()
+                cur.execute(
+                    "INSERT INTO kmw_board_meta (singleton_id, schema_version, slug, board_created_at) "
+                    "VALUES (1, ?, ?, ?)",
+                    (SCHEMA_VERSION, ident.slug, ident.board_created_at),
+                )
+                episode_ledger._bootstrap_schema_in_cursor(cur)
+        except episode_ledger.LedgerInconsistentError as exc:
+            raise HostStorageError(
+                "ledger_schema_mismatch",
+                f"Ledger schema inconsistent: {exc}",
+                store_kind="ledger",
+            ) from exc
+        except (sqlite3.Error, episode_ledger.LedgerError) as exc:
             raise HostStorageError(
                 "storage_unavailable",
                 f"Failed bootstrapping kmw_board_meta: {exc}",
@@ -824,22 +857,21 @@ def _bootstrap_or_verify_activity(
 
         if not tables:
             try:
-                check_conn.execute(
-                    """
-                    CREATE TABLE kmw_activity_meta (
-                        singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
-                        schema_version INTEGER NOT NULL
+                with _atomic_bootstrap_tx(check_conn) as cur:
+                    cur.execute(
+                        """
+                        CREATE TABLE kmw_activity_meta (
+                            singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                            schema_version INTEGER NOT NULL
+                        )
+                        """
                     )
-                    """
-                )
-                check_conn.execute(
-                    "INSERT INTO kmw_activity_meta (singleton_id, schema_version) VALUES (1, ?)",
-                    (SCHEMA_VERSION,),
-                )
-                check_conn.commit()
+                    cur.execute(
+                        "INSERT INTO kmw_activity_meta (singleton_id, schema_version) VALUES (1, ?)",
+                        (SCHEMA_VERSION,),
+                    )
+                    handoff._create_schema_in_cursor(cur)
             except sqlite3.Error as exc:
-                if check_conn.in_transaction:
-                    check_conn.rollback()
                 raise HostStorageError(
                     "storage_unavailable",
                     f"Failed bootstrapping kmw_activity_meta: {exc}",
@@ -913,34 +945,32 @@ def _bootstrap_or_verify_receiver(conn: sqlite3.Connection) -> None:
 
     if not tables:
         try:
-            conn.execute(
-                """
-                CREATE TABLE kmw_receiver_meta (
-                    singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
-                    schema_version INTEGER NOT NULL
+            with _atomic_bootstrap_tx(conn) as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE kmw_receiver_meta (
+                        singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                        schema_version INTEGER NOT NULL
+                    )
+                    """
                 )
-                """
-            )
-            conn.execute(
-                "INSERT INTO kmw_receiver_meta (singleton_id, schema_version) VALUES (1, ?)",
-                (SCHEMA_VERSION,),
-            )
-            conn.execute(
-                """
-                CREATE TABLE seen_checks (
-                    nonce TEXT PRIMARY KEY,
-                    loc TEXT NOT NULL,
-                    assignee TEXT NOT NULL,
-                    session_id TEXT NOT NULL,
-                    first_seen INTEGER NOT NULL,
-                    expires_at INTEGER NOT NULL
+                cur.execute(
+                    "INSERT INTO kmw_receiver_meta (singleton_id, schema_version) VALUES (1, ?)",
+                    (SCHEMA_VERSION,),
                 )
-                """
-            )
-            conn.commit()
+                cur.execute(
+                    """
+                    CREATE TABLE seen_checks (
+                        nonce TEXT PRIMARY KEY,
+                        loc TEXT NOT NULL,
+                        assignee TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        first_seen INTEGER NOT NULL,
+                        expires_at INTEGER NOT NULL
+                    )
+                    """
+                )
         except sqlite3.Error as exc:
-            if conn.in_transaction:
-                conn.rollback()
             raise HostStorageError(
                 "storage_unavailable",
                 f"Failed bootstrapping receiver schema: {exc}",

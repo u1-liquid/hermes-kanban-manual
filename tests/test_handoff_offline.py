@@ -86,7 +86,6 @@ class HandoffOfflineTests(unittest.TestCase):
         self,
         principal_id: str,
         *,
-        grants: frozenset[str],
         board_id: str = BOARD_ID,
         tenant_id: str = TENANT_ID,
         task_id: str = TASK_ID,
@@ -102,24 +101,8 @@ class HandoffOfflineTests(unittest.TestCase):
                 task_id=task_id,
                 manual_run_id=manual_run_id,
             ),
-            grants=grants,
             persona_id=persona_id,
         )
-
-    def _owner_grants(self) -> frozenset[str]:
-        mod = self._require_handoff()
-        return frozenset(
-            {
-                mod.GRANT_HANDOFF_SEND,
-                mod.GRANT_REMINDER_SCAN,
-                mod.GRANT_PROGRESS_WRITE,
-                mod.GRANT_HEARTBEAT_WRITE,
-            }
-        )
-
-    def _ack_grants(self) -> frozenset[str]:
-        mod = self._require_handoff()
-        return frozenset({mod.GRANT_HANDOFF_ACK})
 
     def _sample_payload(self, **overrides):
         mod = self._require_handoff()
@@ -159,7 +142,7 @@ class HandoffOfflineTests(unittest.TestCase):
         store = self._open_store()
         self._seed_default_task(store)
         svc = mod.OfflineHandoffService(store, clock)
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
+        ctx_a = self._ctx("principal-A")
 
         result = svc.create_handoff(
             ctx_a,
@@ -237,7 +220,7 @@ class HandoffOfflineTests(unittest.TestCase):
         store = self._open_store()
         self._seed_default_task(store)
         svc = mod.OfflineHandoffService(store, clock)
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
+        ctx_a = self._ctx("principal-A")
 
         # Identity/authority override in mapping payload rejected.
         for forbidden_key, forbidden_val in (
@@ -263,8 +246,8 @@ class HandoffOfflineTests(unittest.TestCase):
             with self.assertRaises(mod.IdentityOverrideError):
                 svc.create_handoff(ctx_a, raw)
 
-        # Persona / self / current owner / unauthorized recipient rejected.
-        for bad_recipient in ("self", "principal-A", "persona-alpha", "persona:bot", "principal-C"):
+        # Persona / self / current owner rejected as recipient.
+        for bad_recipient in ("self", "principal-A", "persona-alpha", "persona:bot"):
             with self.assertRaises((mod.ValidationError, mod.AuthorizationError)):
                 svc.create_handoff(
                     ctx_a,
@@ -276,24 +259,19 @@ class HandoffOfflineTests(unittest.TestCase):
 
         # Persona or self as sender rejected.
         for bad_sender in ("self", "persona-alpha", "persona:override"):
-            bad_ctx = self._ctx(bad_sender, grants=self._owner_grants())
+            bad_ctx = self._ctx(bad_sender)
             with self.assertRaises((mod.ValidationError, mod.AuthorizationError)):
                 svc.create_handoff(bad_ctx, self._sample_payload(request_id=f"req-s-{bad_sender}"))
 
-        # Non-owner B cannot create handoff even with send grant.
-        ctx_b_send = self._ctx("principal-B", grants=self._owner_grants())
+        # Non-owner B cannot create handoff.
+        ctx_b_send = self._ctx("principal-B")
         with self.assertRaises(mod.AuthorizationError):
             svc.create_handoff(ctx_b_send, self._sample_payload(request_id="req-non-owner"))
-
-        # Ungranted owner rejected.
-        ctx_a_ungranted = self._ctx("principal-A", grants=frozenset())
-        with self.assertRaises(mod.AuthorizationError):
-            svc.create_handoff(ctx_a_ungranted, self._sample_payload(request_id="req-ungranted"))
 
         # Non-positive / non-int manual run rejected.
         for bad_run in (0, -2, True, "1"):
             bad_run_ctx = self._ctx(
-                "principal-A", grants=self._owner_grants(), manual_run_id=bad_run  # type: ignore[arg-type]
+                "principal-A", manual_run_id=bad_run  # type: ignore[arg-type]
             )
             with self.assertRaises(mod.ValidationError):
                 svc.create_handoff(bad_run_ctx, self._sample_payload(request_id="req-bad-run"))
@@ -306,7 +284,7 @@ class HandoffOfflineTests(unittest.TestCase):
             svc.create_handoff(ctx_a, self._sample_payload(request_id="req-stale-run"))
 
         wrong_board = self._ctx(
-            "principal-A", grants=self._owner_grants(), board_id="board-other", manual_run_id=2
+            "principal-A", board_id="board-other", manual_run_id=2
         )
         with self.assertRaises(mod.ScopeMismatchError):
             svc.create_handoff(wrong_board, self._sample_payload(request_id="req-wrong-board"))
@@ -317,7 +295,7 @@ class HandoffOfflineTests(unittest.TestCase):
         store = self._open_store()
         self._seed_default_task(store)
         svc = mod.OfflineHandoffService(store, clock)
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
+        ctx_a = self._ctx("principal-A")
 
         bad_texts = (
             "see https://example.com/spec",
@@ -367,7 +345,7 @@ class HandoffOfflineTests(unittest.TestCase):
         store = self._open_store()
         self._seed_default_task(store)
         svc = mod.OfflineHandoffService(store, clock)
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
+        ctx_a = self._ctx("principal-A")
         payload = self._sample_payload(request_id="req-lost-reply")
 
         first = svc.create_handoff(ctx_a, payload)
@@ -375,11 +353,6 @@ class HandoffOfflineTests(unittest.TestCase):
         self.assertFalse(first.replayed)
         self.assertTrue(first.notification.admitted)
         self.assertEqual(len(store.list_attempts(first.handoff_id)), 1)
-
-        # Check grants BEFORE replay: revoked send grant must fail instead of replaying.
-        ctx_a_no_grant = self._ctx("principal-A", grants=frozenset())
-        with self.assertRaises(mod.AuthorizationError):
-            svc.create_handoff(ctx_a_no_grant, payload)
 
         # Lost reply: identical replay returns original H/comment_id and current state without new attempt.
         clock.advance(45)
@@ -408,7 +381,7 @@ class HandoffOfflineTests(unittest.TestCase):
         store1 = self._open_store()
         self._seed_default_task(store1, eligible_recipients=("principal-B", "principal-C"))
         svc1 = mod.OfflineHandoffService(store1, clock)
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
+        ctx_a = self._ctx("principal-A")
         created = svc1.create_handoff(ctx_a, self._sample_payload(request_id="req-reopen"))
         store1.close()
 
@@ -422,7 +395,7 @@ class HandoffOfflineTests(unittest.TestCase):
         self.assertIsNone(before_ack.ack_receipt)
 
         # Unauthorized ACKs: A and C rejected with recipient_mismatch.
-        ctx_a_ack = self._ctx("principal-A", grants=self._ack_grants())
+        ctx_a_ack = self._ctx("principal-A")
         with self.assertRaises(mod.RecipientMismatchError) as exc_a:
             svc2.ack_handoff(
                 ctx_a_ack,
@@ -431,7 +404,7 @@ class HandoffOfflineTests(unittest.TestCase):
             )
         self.assertEqual(exc_a.exception.code, "recipient_mismatch")
 
-        ctx_c_ack = self._ctx("principal-C", grants=self._ack_grants())
+        ctx_c_ack = self._ctx("principal-C")
         with self.assertRaises(mod.RecipientMismatchError) as exc_c:
             svc2.ack_handoff(
                 ctx_c_ack,
@@ -440,17 +413,8 @@ class HandoffOfflineTests(unittest.TestCase):
             )
         self.assertEqual(exc_c.exception.code, "recipient_mismatch")
 
-        # Ungranted B rejected before any lookup/replay.
-        ctx_b_ungranted = self._ctx("principal-B", grants=frozenset())
-        with self.assertRaises(mod.AuthorizationError):
-            svc2.ack_handoff(
-                ctx_b_ungranted,
-                handoff_id=created.handoff_id,
-                origin_comment_id=created.comment_id,
-            )
-
         # Strict integer reference to original comment_id required.
-        ctx_b = self._ctx("principal-B", grants=self._ack_grants())
+        ctx_b = self._ctx("principal-B")
         for bad_ref in (str(created.comment_id), True, float(created.comment_id), 0, created.comment_id + 99):
             with self.assertRaises((mod.ValidationError, mod.CommentReferenceError)):
                 svc2.ack_handoff(
@@ -479,14 +443,6 @@ class HandoffOfflineTests(unittest.TestCase):
         independent = svc3.get_handoff(ctx_b, handoff_id=created.handoff_id)
         self.assertTrue(independent.acked)
         self.assertEqual(independent.ack_receipt, receipt1)
-
-        # Grants checked before duplicate ACK replay.
-        with self.assertRaises(mod.AuthorizationError):
-            svc3.ack_handoff(
-                ctx_b_ungranted,
-                handoff_id=created.handoff_id,
-                origin_comment_id=created.comment_id,
-            )
 
         # Duplicate ACK returns identical typed receipt without creating extra rows.
         clock.advance(50)
@@ -526,7 +482,7 @@ class HandoffOfflineTests(unittest.TestCase):
         store = self._open_store()
         self._seed_default_task(store)
         svc = mod.OfflineHandoffService(store, clock)
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
+        ctx_a = self._ctx("principal-A")
 
         # Unpaired prose comments (including prose claiming ACK) are ignored.
         store.add_unpaired_prose_comment(
@@ -591,7 +547,7 @@ class HandoffOfflineTests(unittest.TestCase):
         store = self._open_store()
         self._seed_default_task(store)
         svc = mod.OfflineHandoffService(store, clock)
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
+        ctx_a = self._ctx("principal-A")
 
         # Force event insert failure inside SQLite after comment insert.
         with contextlib.closing(sqlite3.connect(self.db_path)) as conn, conn:
@@ -633,7 +589,7 @@ class HandoffOfflineTests(unittest.TestCase):
             )
             conn.commit()
 
-        ctx_b = self._ctx("principal-B", grants=self._ack_grants())
+        ctx_b = self._ctx("principal-B")
         with self.assertRaises(sqlite3.IntegrityError):
             svc2.ack_handoff(
                 ctx_b,
@@ -656,7 +612,7 @@ class HandoffOfflineTests(unittest.TestCase):
         store = self._open_store()
         self._seed_default_task(store)
         svc = mod.OfflineHandoffService(store, clock)
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
+        ctx_a = self._ctx("principal-A")
 
         created = svc.create_handoff(ctx_a, self._sample_payload(request_id="req-boundary"))
         self.assertEqual(created.notification.attempt_number, 1)
@@ -675,6 +631,19 @@ class HandoffOfflineTests(unittest.TestCase):
         svc_b = mod.OfflineHandoffService(store_b, clock_b)
 
         c_b = svc_b.create_handoff(ctx_a, self._sample_payload(request_id="req-b900"))
+        store_b.record_producer_attempt_outcome(
+            board_id=BOARD_ID,
+            tenant_id=TENANT_ID,
+            task_id=TASK_ID,
+            manual_run_id=1,
+            handoff_id=c_b.handoff_id,
+            attempt_id=c_b.notification.attempt_id,
+            attempt_number=1,
+            outcome="failed",
+            proven_non_send=True,
+            recorded_at=clock_b.now(),
+            detail="offline_fail",
+        )
         svc_b.record_attempt_result(
             ctx_a,
             handoff_id=c_b.handoff_id,
@@ -719,16 +688,29 @@ class HandoffOfflineTests(unittest.TestCase):
         store = self._open_store()
         self._seed_default_task(store)
         svc = mod.OfflineHandoffService(store, clock)
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
+        ctx_a = self._ctx("principal-A")
 
         created = svc.create_handoff(ctx_a, self._sample_payload(request_id="req-1200"))
-        # Unknown outcome still consumes slot #1.
+        # Definitely unsent failed outcome still consumes slot #1 and remains retry-eligible after cooldown.
+        store.record_producer_attempt_outcome(
+            board_id=BOARD_ID,
+            tenant_id=TENANT_ID,
+            task_id=TASK_ID,
+            manual_run_id=1,
+            handoff_id=created.handoff_id,
+            attempt_id=created.notification.attempt_id,
+            attempt_number=1,
+            outcome="failed",
+            proven_non_send=True,
+            recorded_at=clock.now(),
+            detail="route_unavailable",
+        )
         svc.record_attempt_result(
             ctx_a,
             handoff_id=created.handoff_id,
             attempt_id=created.notification.attempt_id,
-            outcome="unknown",
-            detail="timeout_unknown",
+            outcome="failed",
+            detail="route_unavailable",
         )
 
         # First 600s scan tick at +600s: scanned, no retry (<900s).
@@ -784,6 +766,19 @@ class HandoffOfflineTests(unittest.TestCase):
         att3 = scan2400.admitted[0]
         self.assertEqual(att3.attempt_number, 3)
         self.assertEqual(att3.attempt_kind, "reminder")
+        store2.record_producer_attempt_outcome(
+            board_id=BOARD_ID,
+            tenant_id=TENANT_ID,
+            task_id=TASK_ID,
+            manual_run_id=1,
+            handoff_id=created.handoff_id,
+            attempt_id=att3.attempt_id,
+            attempt_number=3,
+            outcome="failed",
+            proven_non_send=True,
+            recorded_at=clock.now(),
+            detail="final_fail",
+        )
         svc2.record_attempt_result(
             ctx_a,
             handoff_id=created.handoff_id,
@@ -806,8 +801,8 @@ class HandoffOfflineTests(unittest.TestCase):
         store = self._open_store()
         self._seed_default_task(store)
         svc = mod.OfflineHandoffService(store, clock)
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
-        ctx_b = self._ctx("principal-B", grants=self._ack_grants())
+        ctx_a = self._ctx("principal-A")
+        ctx_b = self._ctx("principal-B")
 
         created = svc.create_handoff(ctx_a, self._sample_payload(request_id="req-ack-silence"))
 
@@ -864,7 +859,7 @@ class HandoffOfflineTests(unittest.TestCase):
         store = self._open_store()
         self._seed_default_task(store)
         svc = mod.OfflineHandoffService(store, clock)
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
+        ctx_a = self._ctx("principal-A")
 
         created = svc.create_handoff(ctx_a, self._sample_payload(request_id="req-hold"))
         svc.record_attempt_result(
@@ -907,7 +902,7 @@ class HandoffOfflineTests(unittest.TestCase):
             board_id=BOARD_ID, tenant_id=TENANT_ID, task_id=TASK_ID, manual_run_id=2
         )
         clock.advance(1200)
-        ctx_a_run2 = self._ctx("principal-A", grants=self._owner_grants(), manual_run_id=2)
+        ctx_a_run2 = self._ctx("principal-A", manual_run_id=2)
         blocked_stale = svc.admit_reminder(ctx_a_run2, created.handoff_id)
         self.assertFalse(blocked_stale.admitted)
         self.assertEqual(blocked_stale.reason, "stale_run")
@@ -919,8 +914,8 @@ class HandoffOfflineTests(unittest.TestCase):
         store = self._open_store()
         self._seed_default_task(store)
         svc = mod.OfflineHandoffService(store, clock)
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
-        ctx_b = self._ctx("principal-B", grants=self._owner_grants() | self._ack_grants())
+        ctx_a = self._ctx("principal-A")
+        ctx_b = self._ctx("principal-B")
 
         created = svc.create_handoff(ctx_a, self._sample_payload(request_id="req-progress"))
 
@@ -1027,9 +1022,9 @@ class HandoffOfflineTests(unittest.TestCase):
 
     def test_13_ack_revalidates_run_owner_and_recipient_first_and_duplicate(self) -> None:
         mod = self._require_handoff()
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
-        ctx_b = self._ctx("principal-B", grants=self._ack_grants())
-        ctx_c = self._ctx("principal-C", grants=self._ack_grants())
+        ctx_a = self._ctx("principal-A")
+        ctx_b = self._ctx("principal-B")
+        ctx_c = self._ctx("principal-C")
 
         # (a) Owner change BEFORE first ACK -> refused without state change.
         db_owner_first = os.path.join(self._tmp.name, "ack_owner_first.sqlite3")
@@ -1061,7 +1056,7 @@ class HandoffOfflineTests(unittest.TestCase):
         # Preserve A/C mismatch before valid cold B ACK.
         with self.assertRaises(mod.RecipientMismatchError) as exc_a:
             svc2_reopen.ack_handoff(
-                self._ctx("principal-A", grants=self._ack_grants()),
+                self._ctx("principal-A"),
                 handoff_id=h2.handoff_id,
                 origin_comment_id=h2.comment_id,
             )
@@ -1084,42 +1079,7 @@ class HandoffOfflineTests(unittest.TestCase):
             svc2_reopen.ack_handoff(ctx_b, handoff_id=h2.handoff_id, origin_comment_id=h2.comment_id)
         self.assertEqual(self._table_counts(db_owner_dup), counts_after_ack)
 
-        # (c) Recipient removal BEFORE first ACK (owner still A) -> refused without state change.
-        db_recip_first = os.path.join(self._tmp.name, "ack_recip_first.sqlite3")
-        s3 = self._open_store(db_recip_first)
-        self._seed_default_task(s3, eligible_recipients=("principal-B", "principal-C"))
-        svc3 = mod.OfflineHandoffService(s3, clock)
-        h3 = svc3.create_handoff(ctx_a, self._sample_payload(request_id="req-ack-rec-1"))
-        counts_h3 = self._table_counts(db_recip_first)
-        with contextlib.closing(sqlite3.connect(db_recip_first)) as conn, conn:
-            conn.execute(
-                "DELETE FROM task_principals WHERE board_id = ? AND tenant_id = ? AND task_id = ? AND principal_id = 'principal-B'",
-                (BOARD_ID, TENANT_ID, TASK_ID),
-            )
-            conn.commit()
-        with self.assertRaises(mod.AuthorizationError):
-            svc3.ack_handoff(ctx_b, handoff_id=h3.handoff_id, origin_comment_id=h3.comment_id)
-        self.assertEqual(self._table_counts(db_recip_first), counts_h3)
-
-        # (d) Recipient removal AFTER valid ACK, BEFORE duplicate ACK -> refused without state change.
-        db_recip_dup = os.path.join(self._tmp.name, "ack_recip_dup.sqlite3")
-        s4 = self._open_store(db_recip_dup)
-        self._seed_default_task(s4, eligible_recipients=("principal-B", "principal-C"))
-        svc4 = mod.OfflineHandoffService(s4, clock)
-        h4 = svc4.create_handoff(ctx_a, self._sample_payload(request_id="req-ack-rec-2"))
-        svc4.ack_handoff(ctx_b, handoff_id=h4.handoff_id, origin_comment_id=h4.comment_id)
-        counts_h4 = self._table_counts(db_recip_dup)
-        with contextlib.closing(sqlite3.connect(db_recip_dup)) as conn, conn:
-            conn.execute(
-                "UPDATE task_principals SET is_eligible_recipient = 0 WHERE board_id = ? AND tenant_id = ? AND task_id = ? AND principal_id = 'principal-B'",
-                (BOARD_ID, TENANT_ID, TASK_ID),
-            )
-            conn.commit()
-        with self.assertRaises(mod.AuthorizationError):
-            svc4.ack_handoff(ctx_b, handoff_id=h4.handoff_id, origin_comment_id=h4.comment_id)
-        self.assertEqual(self._table_counts(db_recip_dup), counts_h4)
-
-        # (e) Recipient turned persona BEFORE first ACK -> refused without state change.
+        # (c) Recipient turned persona BEFORE first ACK -> refused without state change.
         db_recip_persona = os.path.join(self._tmp.name, "ack_recip_persona.sqlite3")
         s5 = self._open_store(db_recip_persona)
         self._seed_default_task(s5, eligible_recipients=("principal-B",))
@@ -1136,7 +1096,7 @@ class HandoffOfflineTests(unittest.TestCase):
             svc5.ack_handoff(ctx_b, handoff_id=h5.handoff_id, origin_comment_id=h5.comment_id)
         self.assertEqual(self._table_counts(db_recip_persona), counts_h5)
 
-        # (f) Stale manual run BEFORE duplicate ACK -> refused without state change.
+        # (d) Stale manual run BEFORE duplicate ACK -> refused without state change.
         db_stale_dup = os.path.join(self._tmp.name, "ack_stale_dup.sqlite3")
         s6 = self._open_store(db_stale_dup)
         self._seed_default_task(s6, eligible_recipients=("principal-B",))
@@ -1147,14 +1107,14 @@ class HandoffOfflineTests(unittest.TestCase):
         s6.set_current_manual_run(board_id=BOARD_ID, tenant_id=TENANT_ID, task_id=TASK_ID, manual_run_id=2)
         with self.assertRaises(mod.StaleRunError):
             svc6.ack_handoff(ctx_b, handoff_id=h6.handoff_id, origin_comment_id=h6.comment_id)
-        ctx_b_run2 = self._ctx("principal-B", grants=self._ack_grants(), manual_run_id=2)
+        ctx_b_run2 = self._ctx("principal-B", manual_run_id=2)
         with self.assertRaises(mod.StaleRunError):
             svc6.ack_handoff(ctx_b_run2, handoff_id=h6.handoff_id, origin_comment_id=h6.comment_id)
         self.assertEqual(self._table_counts(db_stale_dup), counts_h6)
 
     def test_14_attempts_revalidate_owner_and_recipient_postcommit_direct_and_scan(self) -> None:
         mod = self._require_handoff()
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
+        ctx_a = self._ctx("principal-A")
 
         class _PostCommitMutatingStore(mod.SQLiteHandoffStore):
             def __init__(self, db_path: str, on_after_commit) -> None:
@@ -1197,18 +1157,18 @@ class HandoffOfflineTests(unittest.TestCase):
         self.assertFalse(res_pc_owner.notification.admitted)
         self.assertEqual(len(s_pc_owner.list_attempts(res_pc_owner.handoff_id)), 0)
 
-        # (a2) Immediate postcommit: recipient B removed between Tx1 commit and Tx2 attempt admission.
+        # (a2) Immediate postcommit: recipient B marked persona between Tx1 commit and Tx2 attempt admission.
         db_pc_recip = os.path.join(self._tmp.name, "pc_recip.sqlite3")
 
-        def _remove_recip_pc() -> None:
+        def _mark_recip_persona_pc() -> None:
             with contextlib.closing(sqlite3.connect(db_pc_recip)) as conn, conn:
                 conn.execute(
-                    "DELETE FROM task_principals WHERE board_id = ? AND tenant_id = ? AND task_id = ? AND principal_id = 'principal-B'",
+                    "UPDATE task_principals SET is_persona = 1, is_eligible_recipient = 0 WHERE board_id = ? AND tenant_id = ? AND task_id = ? AND principal_id = 'principal-B'",
                     (BOARD_ID, TENANT_ID, TASK_ID),
                 )
                 conn.commit()
 
-        s_pc_recip = _PostCommitMutatingStore(db_pc_recip, _remove_recip_pc)
+        s_pc_recip = _PostCommitMutatingStore(db_pc_recip, _mark_recip_persona_pc)
         self._stores.append(s_pc_recip)
         self._seed_default_task(s_pc_recip)
         s_pc_recip.arm_once()
@@ -1227,6 +1187,19 @@ class HandoffOfflineTests(unittest.TestCase):
         self._seed_default_task(s_do)
         svc_do = mod.OfflineHandoffService(s_do, clock_d)
         h_do = svc_do.create_handoff(ctx_a, self._sample_payload(request_id="req-do"))
+        s_do.record_producer_attempt_outcome(
+            board_id=BOARD_ID,
+            tenant_id=TENANT_ID,
+            task_id=TASK_ID,
+            manual_run_id=1,
+            handoff_id=h_do.handoff_id,
+            attempt_id=h_do.notification.attempt_id,
+            attempt_number=1,
+            outcome="failed",
+            proven_non_send=True,
+            recorded_at=clock_d.now(),
+            detail="route_unavailable",
+        )
         svc_do.record_attempt_result(
             ctx_a, handoff_id=h_do.handoff_id, attempt_id=h_do.notification.attempt_id, outcome="failed"
         )
@@ -1241,20 +1214,33 @@ class HandoffOfflineTests(unittest.TestCase):
             svc_do.admit_reminder(ctx_a, h_do.handoff_id)
         self.assertEqual(len(s_do.list_attempts(h_do.handoff_id)), 1)
 
-        # (b2) Direct admit_reminder: recipient removed independently (owner still A) -> refused, no attempt written.
+        # (b2) Direct admit_reminder: recipient marked persona independently (owner still A) -> refused, no attempt written.
         db_dir_recip = os.path.join(self._tmp.name, "dir_recip.sqlite3")
         clock_dr = mod.SyntheticClock(1_700_220_000)
         s_dr = self._open_store(db_dir_recip)
         self._seed_default_task(s_dr)
         svc_dr = mod.OfflineHandoffService(s_dr, clock_dr)
         h_dr = svc_dr.create_handoff(ctx_a, self._sample_payload(request_id="req-dr"))
+        s_dr.record_producer_attempt_outcome(
+            board_id=BOARD_ID,
+            tenant_id=TENANT_ID,
+            task_id=TASK_ID,
+            manual_run_id=1,
+            handoff_id=h_dr.handoff_id,
+            attempt_id=h_dr.notification.attempt_id,
+            attempt_number=1,
+            outcome="failed",
+            proven_non_send=True,
+            recorded_at=clock_dr.now(),
+            detail="route_unavailable",
+        )
         svc_dr.record_attempt_result(
             ctx_a, handoff_id=h_dr.handoff_id, attempt_id=h_dr.notification.attempt_id, outcome="failed"
         )
         clock_dr.advance(900)
         with contextlib.closing(sqlite3.connect(db_dir_recip)) as conn, conn:
             conn.execute(
-                "DELETE FROM task_principals WHERE board_id = ? AND tenant_id = ? AND task_id = ? AND principal_id = 'principal-B'",
+                "UPDATE task_principals SET is_persona = 1, is_eligible_recipient = 0 WHERE board_id = ? AND tenant_id = ? AND task_id = ? AND principal_id = 'principal-B'",
                 (BOARD_ID, TENANT_ID, TASK_ID),
             )
             conn.commit()
@@ -1263,7 +1249,7 @@ class HandoffOfflineTests(unittest.TestCase):
         self.assertFalse(dec_dr.admitted)
         self.assertEqual(len(s_dr.list_attempts(h_dr.handoff_id)), 1)
 
-        # (c) Scan reminders: recipient B removed while C remains eligible -> B refused, C admitted.
+        # (c) Scan reminders: recipient B marked persona while C remains non-persona -> B refused, C admitted.
         db_scan_recip = os.path.join(self._tmp.name, "scan_recip.sqlite3")
         clock_sr = mod.SyntheticClock(1_700_230_000)
         s_sr = self._open_store(db_scan_recip)
@@ -1271,6 +1257,20 @@ class HandoffOfflineTests(unittest.TestCase):
         svc_sr = mod.OfflineHandoffService(s_sr, clock_sr)
         h_b = svc_sr.create_handoff(ctx_a, self._sample_payload(request_id="req-sr-b", recipient_id="principal-B"))
         h_c = svc_sr.create_handoff(ctx_a, self._sample_payload(request_id="req-sr-c", recipient_id="principal-C"))
+        for h_item in (h_b, h_c):
+            s_sr.record_producer_attempt_outcome(
+                board_id=BOARD_ID,
+                tenant_id=TENANT_ID,
+                task_id=TASK_ID,
+                manual_run_id=1,
+                handoff_id=h_item.handoff_id,
+                attempt_id=h_item.notification.attempt_id,
+                attempt_number=1,
+                outcome="failed",
+                proven_non_send=True,
+                recorded_at=clock_sr.now(),
+                detail="route_unavailable",
+            )
         svc_sr.record_attempt_result(
             ctx_a, handoff_id=h_b.handoff_id, attempt_id=h_b.notification.attempt_id, outcome="failed"
         )
@@ -1280,7 +1280,7 @@ class HandoffOfflineTests(unittest.TestCase):
         clock_sr.advance(1200)
         with contextlib.closing(sqlite3.connect(db_scan_recip)) as conn, conn:
             conn.execute(
-                "DELETE FROM task_principals WHERE board_id = ? AND tenant_id = ? AND task_id = ? AND principal_id = 'principal-B'",
+                "UPDATE task_principals SET is_persona = 1, is_eligible_recipient = 0 WHERE board_id = ? AND tenant_id = ? AND task_id = ? AND principal_id = 'principal-B'",
                 (BOARD_ID, TENANT_ID, TASK_ID),
             )
             conn.commit()
@@ -1298,7 +1298,7 @@ class HandoffOfflineTests(unittest.TestCase):
         s1 = self._open_store()
         self._seed_default_task(s1, eligible_recipients=("principal-B", "principal-C"))
         svc1 = mod.OfflineHandoffService(s1, clock)
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
+        ctx_a = self._ctx("principal-A")
         h_ab = svc1.create_handoff(ctx_a, self._sample_payload(request_id="req-read-ab", recipient_id="principal-B"))
         h_ac = svc1.create_handoff(ctx_a, self._sample_payload(request_id="req-read-ac", recipient_id="principal-C"))
 
@@ -1311,55 +1311,42 @@ class HandoffOfflineTests(unittest.TestCase):
             )
         s1.close()
 
-        # Real close/reopen cold reads via bound context and existing operation grants.
+        # Real close/reopen cold reads via bound participant context.
         s2 = self._open_store()
         svc2 = mod.OfflineHandoffService(s2, clock)
 
-        ctx_a_send = self._ctx("principal-A", grants=frozenset({mod.GRANT_HANDOFF_SEND}))
-        ctx_a_scan = self._ctx("principal-A", grants=frozenset({mod.GRANT_REMINDER_SCAN}))
-        ctx_b_ack = self._ctx("principal-B", grants=self._ack_grants())
-        self.assertEqual(svc2.get_handoff(ctx_a_send, handoff_id=h_ab.handoff_id).handoff_id, h_ab.handoff_id)
-        self.assertEqual(svc2.get_handoff(ctx_a_scan, handoff_id=h_ab.handoff_id).handoff_id, h_ab.handoff_id)
-        self.assertEqual(svc2.get_handoff(ctx_b_ack, handoff_id=h_ab.handoff_id).handoff_id, h_ab.handoff_id)
-
-        # Ungranted or wrong-operation-grant contexts rejected.
-        for bad_ctx in (
-            self._ctx("principal-A", grants=frozenset()),
-            self._ctx("principal-B", grants=frozenset()),
-            self._ctx("principal-A", grants=self._ack_grants()),
-            self._ctx("principal-A", grants=frozenset({mod.GRANT_PROGRESS_WRITE})),
-            self._ctx("principal-B", grants=frozenset({mod.GRANT_HANDOFF_SEND})),
-        ):
-            with self.assertRaises(mod.AuthorizationError):
-                svc2.get_handoff(bad_ctx, handoff_id=h_ab.handoff_id)
+        ctx_a_read = self._ctx("principal-A")
+        ctx_b_read = self._ctx("principal-B")
+        self.assertEqual(svc2.get_handoff(ctx_a_read, handoff_id=h_ab.handoff_id).handoff_id, h_ab.handoff_id)
+        self.assertEqual(svc2.get_handoff(ctx_b_read, handoff_id=h_ab.handoff_id).handoff_id, h_ab.handoff_id)
 
         # Unrelated records rejected: C cannot read A->B; B cannot read A->C.
-        ctx_c_all = self._ctx("principal-C", grants=self._owner_grants() | self._ack_grants())
+        ctx_c_read = self._ctx("principal-C")
         with self.assertRaises(mod.AuthorizationError):
-            svc2.get_handoff(ctx_c_all, handoff_id=h_ab.handoff_id)
+            svc2.get_handoff(ctx_c_read, handoff_id=h_ab.handoff_id)
         with self.assertRaises(mod.AuthorizationError):
-            svc2.get_handoff(ctx_b_ack, handoff_id=h_ac.handoff_id)
+            svc2.get_handoff(ctx_b_read, handoff_id=h_ac.handoff_id)
 
         # Stale manual run rejected.
         s2.set_current_manual_run(board_id=BOARD_ID, tenant_id=TENANT_ID, task_id=TASK_ID, manual_run_id=2)
         with self.assertRaises(mod.StaleRunError):
-            svc2.get_handoff(ctx_a_send, handoff_id=h_ab.handoff_id)
+            svc2.get_handoff(ctx_a_read, handoff_id=h_ab.handoff_id)
         with self.assertRaises(mod.StaleRunError):
             svc2.get_handoff(
-                self._ctx("principal-A", grants=self._owner_grants(), manual_run_id=2),
+                self._ctx("principal-A", manual_run_id=2),
                 handoff_id=h_ab.handoff_id,
             )
 
-        # Restore run 1, remove B -> B cannot cold-read; change owner -> neither A nor B can cold-read.
+        # Restore run 1, mark B as persona -> B cannot cold-read; change owner -> neither A nor B can cold-read.
         s2.set_current_manual_run(board_id=BOARD_ID, tenant_id=TENANT_ID, task_id=TASK_ID, manual_run_id=1)
         with contextlib.closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute(
-                "DELETE FROM task_principals WHERE board_id = ? AND tenant_id = ? AND task_id = ? AND principal_id = 'principal-B'",
+                "UPDATE task_principals SET is_persona = 1, is_eligible_recipient = 0 WHERE board_id = ? AND tenant_id = ? AND task_id = ? AND principal_id = 'principal-B'",
                 (BOARD_ID, TENANT_ID, TASK_ID),
             )
             conn.commit()
-        with self.assertRaises(mod.AuthorizationError):
-            svc2.get_handoff(ctx_b_ack, handoff_id=h_ab.handoff_id)
+        with self.assertRaises(mod.ValidationError):
+            svc2.get_handoff(ctx_b_read, handoff_id=h_ab.handoff_id)
         with contextlib.closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute(
                 "UPDATE task_state SET owner_id = 'principal-D' WHERE board_id = ? AND tenant_id = ? AND task_id = ?",
@@ -1367,12 +1354,12 @@ class HandoffOfflineTests(unittest.TestCase):
             )
             conn.commit()
         with self.assertRaises(mod.AuthorizationError):
-            svc2.get_handoff(ctx_a_send, handoff_id=h_ab.handoff_id)
+            svc2.get_handoff(ctx_a_read, handoff_id=h_ab.handoff_id)
 
     def test_16_reject_stale_and_nonowner_scan_before_cadence_and_valid_same_tick(self) -> None:
         mod = self._require_handoff()
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
-        ctx_c = self._ctx("principal-C", grants=self._owner_grants())
+        ctx_a = self._ctx("principal-A")
+        ctx_c = self._ctx("principal-C")
 
         # (a) Non-owner scan rejected before writing cadence; same-tick owner scan succeeds.
         db_no = os.path.join(self._tmp.name, "scan_nonowner.sqlite3")
@@ -1381,6 +1368,19 @@ class HandoffOfflineTests(unittest.TestCase):
         self._seed_default_task(s_no, eligible_recipients=("principal-B", "principal-C"))
         svc_no = mod.OfflineHandoffService(s_no, clock)
         h_no = svc_no.create_handoff(ctx_a, self._sample_payload(request_id="req-scan-no"))
+        s_no.record_producer_attempt_outcome(
+            board_id=BOARD_ID,
+            tenant_id=TENANT_ID,
+            task_id=TASK_ID,
+            manual_run_id=1,
+            handoff_id=h_no.handoff_id,
+            attempt_id=h_no.notification.attempt_id,
+            attempt_number=1,
+            outcome="failed",
+            proven_non_send=True,
+            recorded_at=clock.now(),
+            detail="route_unavailable",
+        )
         svc_no.record_attempt_result(
             ctx_a, handoff_id=h_no.handoff_id, attempt_id=h_no.notification.attempt_id, outcome="failed"
         )
@@ -1403,9 +1403,22 @@ class HandoffOfflineTests(unittest.TestCase):
         s_st = self._open_store(db_st)
         self._seed_default_task(s_st, manual_run_id=2)
         svc_st = mod.OfflineHandoffService(s_st, clock_s)
-        ctx_a_run2 = self._ctx("principal-A", grants=self._owner_grants(), manual_run_id=2)
-        ctx_a_run1 = self._ctx("principal-A", grants=self._owner_grants(), manual_run_id=1)
+        ctx_a_run2 = self._ctx("principal-A", manual_run_id=2)
+        ctx_a_run1 = self._ctx("principal-A", manual_run_id=1)
         h_st = svc_st.create_handoff(ctx_a_run2, self._sample_payload(request_id="req-scan-st"))
+        s_st.record_producer_attempt_outcome(
+            board_id=BOARD_ID,
+            tenant_id=TENANT_ID,
+            task_id=TASK_ID,
+            manual_run_id=2,
+            handoff_id=h_st.handoff_id,
+            attempt_id=h_st.notification.attempt_id,
+            attempt_number=1,
+            outcome="failed",
+            proven_non_send=True,
+            recorded_at=clock_s.now(),
+            detail="route_unavailable",
+        )
         svc_st.record_attempt_result(
             ctx_a_run2, handoff_id=h_st.handoff_id, attempt_id=h_st.notification.attempt_id, outcome="failed"
         )
@@ -1434,8 +1447,8 @@ class HandoffOfflineTests(unittest.TestCase):
         store = self._open_store()
         self._seed_default_task(store, manual_run_id=1)
         svc = mod.OfflineHandoffService(store, clock)
-        ctx_a_r1 = self._ctx("principal-A", grants=self._owner_grants(), manual_run_id=1)
-        ctx_a_r2 = self._ctx("principal-A", grants=self._owner_grants(), manual_run_id=2)
+        ctx_a_r1 = self._ctx("principal-A", manual_run_id=1)
+        ctx_a_r2 = self._ctx("principal-A", manual_run_id=2)
 
         created = svc.create_handoff(ctx_a_r1, self._sample_payload(request_id="req-res-run"))
         att_id = created.notification.attempt_id
@@ -1471,8 +1484,8 @@ class HandoffOfflineTests(unittest.TestCase):
         store = self._open_store()
         self._seed_default_task(store)
         svc = mod.OfflineHandoffService(store, clock)
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
-        ctx_b = self._ctx("principal-B", grants=self._ack_grants())
+        ctx_a = self._ctx("principal-A")
+        ctx_b = self._ctx("principal-B")
 
         created = svc.create_handoff(ctx_a, self._sample_payload(request_id="req-ack-digest"))
         receipt = svc.ack_handoff(ctx_b, handoff_id=created.handoff_id, origin_comment_id=created.comment_id)
@@ -1510,7 +1523,7 @@ class HandoffOfflineTests(unittest.TestCase):
         self._seed_default_task(s_cb, eligible_recipients=("principal-B", "principal-C"))
         svc_cb = mod.OfflineHandoffService(s_cb, clock)
         snap_cb_before = s_cb.get_task_snapshot(board_id=BOARD_ID, tenant_id=TENANT_ID, task_id=TASK_ID)
-        ctx_c_send = self._ctx("principal-C", grants=self._owner_grants())
+        ctx_c_send = self._ctx("principal-C")
         with self.assertRaises(mod.AuthorizationError):
             svc_cb.create_handoff(
                 ctx_c_send,
@@ -1528,7 +1541,7 @@ class HandoffOfflineTests(unittest.TestCase):
         self._seed_default_task(s_as, eligible_recipients=("principal-B",))
         svc_as = mod.OfflineHandoffService(s_as, clock)
         snap_as_before = s_as.get_task_snapshot(board_id=BOARD_ID, tenant_id=TENANT_ID, task_id=TASK_ID)
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
+        ctx_a = self._ctx("principal-A")
         with self.assertRaises(mod.ValidationError):
             svc_as.create_handoff(ctx_a, self._sample_payload(request_id="req-a-self-kw", recipient_id="self"))
         with self.assertRaises(mod.AuthorizationError):
@@ -1546,7 +1559,7 @@ class HandoffOfflineTests(unittest.TestCase):
         s_t1 = self._open_store(db_types)
         self._seed_default_task(s_t1)
         svc_t1 = mod.OfflineHandoffService(s_t1, clock)
-        ctx_b = self._ctx("principal-B", grants=self._ack_grants())
+        ctx_b = self._ctx("principal-B")
         created = svc_t1.create_handoff(ctx_a, self._sample_payload(request_id="req-strict-ack"))
         clock.advance(40)
         first = svc_t1.ack_handoff(ctx_b, handoff_id=created.handoff_id, origin_comment_id=created.comment_id)
@@ -1590,8 +1603,8 @@ class HandoffOfflineTests(unittest.TestCase):
         store = self._open_store()
         self._seed_default_task(store)
         svc = mod.OfflineHandoffService(store, clock)
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
-        ctx_b = self._ctx("principal-B", grants=self._owner_grants() | self._ack_grants())
+        ctx_a = self._ctx("principal-A")
+        ctx_b = self._ctx("principal-B")
 
         created = svc.create_handoff(ctx_a, self._sample_payload(request_id="req-hb-inspect"))
 
@@ -1678,7 +1691,7 @@ class HandoffOfflineTests(unittest.TestCase):
         store = self._open_store()
         self._seed_default_task(store)
         svc = mod.OfflineHandoffService(store, clock)
-        ctx_a = self._ctx("principal-A", grants=self._owner_grants())
+        ctx_a = self._ctx("principal-A")
 
         created = svc.create_handoff(
             ctx_a, self._sample_payload(request_id="req-hb-provenance")

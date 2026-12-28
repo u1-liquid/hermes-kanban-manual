@@ -662,6 +662,7 @@ class HostDelivery:
                 reason=reason,
                 live_receipt=False,
             )
+            self._persist_h1_producer_outcome(request, out)
             self._record_delivery_event(
                 request=request,
                 target=target,
@@ -848,14 +849,14 @@ class HostDelivery:
                     live_receipt=False,
                 )
             else:
-                if injected is not True:
+                if injected is False:
                     outcome = watchdog.DeliveryOutcome(
                         status="transient_non_send",
                         proven_non_send=True,
                         reason="gateway_injection_unavailable",
                         live_receipt=False,
                     )
-                else:
+                elif injected is True:
                     pending.event.wait(timeout=self._wait_timeout_seconds)
                     with self._lock:
                         if pending.outcome is not None:
@@ -867,6 +868,13 @@ class HostDelivery:
                                 reason="local_receipt_timeout",
                                 live_receipt=False,
                             )
+                else:
+                    outcome = watchdog.DeliveryOutcome(
+                        status="unknown",
+                        proven_non_send=False,
+                        reason=f"inject_malformed_return:{type(injected).__name__}",
+                        live_receipt=False,
+                    )
         finally:
             # Step 3: always clean up self-pending and armed-turn table entries.
             with self._lock:
@@ -876,6 +884,7 @@ class HostDelivery:
                     if self._armed_turns.get(arm_key) == nonce:
                         self._armed_turns.pop(arm_key, None)
 
+        self._persist_h1_producer_outcome(request, outcome)
         self._record_delivery_event(
             request=request,
             target=target,
@@ -884,6 +893,90 @@ class HostDelivery:
             reason=outcome.reason,
         )
         return outcome
+
+    def _persist_h1_producer_outcome(
+        self,
+        request: watchdog.DeliveryRequest,
+        outcome: watchdog.DeliveryOutcome,
+    ) -> None:
+        """Persist attempt-bound H1 delivery outcome to activity.db before returning."""
+        if (
+            request.kind != "h1_reminder"
+            or not isinstance(request.handoff_id, str)
+            or not request.handoff_id
+            or type(request.attempt_id) is not int
+            or request.attempt_id <= 0
+            or type(request.attempt_number) is not int
+            or request.attempt_number <= 0
+            or not isinstance(request.tenant, str)
+            or not request.tenant
+        ):
+            return
+        if (
+            outcome.status == "accepted"
+            and not outcome.malformed_receipt
+            and type(outcome.send_nonce) is str
+            and outcome.send_nonce == request.send_nonce
+            and type(outcome.receipt_id) is str
+            and bool(outcome.receipt_id.strip())
+        ):
+            persisted_outcome = "delivered_unacked"
+            proven_non_send = False
+        elif (
+            outcome.status in ("route_unavailable", "transient_non_send", "missing_auth_or_config")
+            and outcome.proven_non_send is True
+        ):
+            persisted_outcome = "failed"
+            proven_non_send = True
+        else:
+            persisted_outcome = "unknown"
+            proven_non_send = False
+
+        now_ts = self._safe_now()
+        if now_ts is None:
+            return
+        held_act = (
+            self._held_activity_accessor(request.board_identity)
+            if self._held_activity_accessor is not None
+            else None
+        )
+        temp_store: host_store.BoardStore | None = None
+        activity_store = held_act
+        try:
+            if activity_store is None:
+                try:
+                    temp_store = self._open_board_store(
+                        request.board_identity,
+                        open_ledger=False,
+                        open_activity=True,
+                        open_receiver=False,
+                    )
+                    activity_store = temp_store.activity_store
+                except Exception:
+                    return
+            if activity_store is None:
+                return
+            persist_fn = getattr(activity_store, "record_producer_attempt_outcome", None)
+            if not callable(persist_fn):
+                return
+            persist_fn(
+                board_id=request.board_identity,
+                tenant_id=request.tenant,
+                task_id=request.task_id,
+                manual_run_id=request.run_id,
+                handoff_id=request.handoff_id,
+                attempt_id=request.attempt_id,
+                attempt_number=request.attempt_number,
+                outcome=persisted_outcome,
+                proven_non_send=proven_non_send,
+                recorded_at=int(now_ts),
+                detail=(outcome.reason or outcome.status)[: handoff.MAX_SUMMARY_LEN],
+            )
+        except Exception:
+            return
+        finally:
+            if temp_store is not None:
+                temp_store.close()
 
     # ── Local guard (pre_llm_call) ──────────────────────────────────────────
 
@@ -1020,7 +1113,7 @@ class HostDelivery:
             if type(tenant) is not str or not tenant.strip():
                 continue
             bpol = policy.find_board_entry(board, tenant)
-            if bpol is None or bpol.tenant is None or owner not in bpol.h1_recipients:
+            if bpol is None or bpol.tenant is None:
                 continue
             run_id = task.current_run_id
             if type(run_id) is not int or run_id <= 0:
@@ -1037,7 +1130,6 @@ class HostDelivery:
                     task_id=task.id,
                     manual_run_id=run_id,
                 ),
-                grants=frozenset({handoff.GRANT_REMINDER_SCAN}),
                 persona_id=None,
             )
             try:
@@ -1115,7 +1207,6 @@ class HostDelivery:
                 task_id=dec.episode.task_id,
                 manual_run_id=dec.episode.run_id,
             ),
-            grants=frozenset({handoff.GRANT_HEARTBEAT_WRITE}),
             persona_id=None,
         )
         try:

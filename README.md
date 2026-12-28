@@ -1,12 +1,15 @@
 # hermes-kanban-manual
 
-Record work on a Hermes Kanban board without launching a worker. The plugin adds four tools to the `kanban` toolset. It does not replace the dashboard or disable the dispatcher itself.
+Manage cards on your existing Hermes Kanban board without launching workers.
+You decide when work starts, pauses, resumes and finishes. The optional
+watchdog sends reminders but never changes card status.
 
-## Setup
+## Install
 
-Tested on Linux with Hermes Agent 1.0.8 and Python 3.14. The plugin uses Hermes internal APIs and `fcntl`. Check compatibility before upgrading Hermes.
+Tested on Linux with Hermes Agent 1.0.8 and Python 3.14. The plugin uses
+internal Hermes APIs and `fcntl`. Check compatibility before upgrading Hermes.
 
-For every Gateway sharing the board, set these options in `config.yaml`:
+Disable automatic dispatch in `config.yaml` on every Gateway sharing the board:
 
 ```yaml
 kanban:
@@ -14,41 +17,90 @@ kanban:
   reconcile_orphans: false
 ```
 
-Restart the affected Gateways when existing work can safely stop. Stop any independent dispatcher. The plugin refuses writes while the dispatcher lock is held. It does not prevent another process from starting a dispatcher later.
+Stop any standalone dispatcher and restart the Gateways when it is safe to
+interrupt existing work. The plugin refuses writes while the dispatcher lock is held.
+It cannot prevent another dispatcher from starting later.
 
-To follow the default branch, install the Git repository without a revision pin:
+Install from the default branch, or add `--ref COMMIT_SHA` to the install
+command with a full 40-character commit ID to pin a reviewed revision.
 
 ```sh
 hermes plugins install u1-liquid/hermes-kanban-manual --no-enable
 hermes plugins doctor hermes-kanban-manual --ci
 hermes plugins enable hermes-kanban-manual --no-allow-tool-override
-hermes plugins auto-update
 ```
 
-The last command reports the Gateway update policy. Check `hermes plugins check-updates --json` for Git tracking. To pin a reviewed revision instead, replace `COMMIT_SHA` with its full 40-character Git commit ID:
+## Work with a card
 
-```sh
-hermes plugins install u1-liquid/hermes-kanban-manual --ref COMMIT_SHA --no-enable
-hermes plugins doctor hermes-kanban-manual --ci
-hermes plugins enable hermes-kanban-manual --no-allow-tool-override
+Start a fresh session as the assigned profile with the `kanban` toolset enabled.
+Every call needs `board` (a named board other than `default`) and `task_id`.
+
+| Tool | Action |
+| --- | --- |
+| `kanban_start` | Start a ready card and save the returned `run_id`. |
+| `kanban_pause` | Pass the current `run_id` to pause indefinitely. This does not stop a process. |
+| `kanban_resume` | Resume a paused card and save the **new** `run_id`. |
+| `kanban_finish` | Pass the current `run_id` and a one-line `summary` of verified work. |
+
+If a transition fails, check the board before retrying. Manual tools do not
+support managed workflows, goal mode or timed waits. Finishing can also fail
+if the card has a publication contract or child links, or if completion would
+recalculate readiness for pending, blocked or timed cards.
+
+## Optional reminders
+
+The watchdog checks running cards on connection and every **10 minutes**.
+After **15 minutes** without new progress, the next eligible scan notifies
+the board's orchestrator. Monitoring follows the card across Gateway restarts,
+regardless of whether work started via Slack, A2A or the CLI.
+
+**Report progress.** The current owner can call `kanban_progress` with
+`run_id` and `evidence`, or post a comment like this for run `42`:
+
+```text
+[manual-progress run=42] Fixed the import error. The offline suite now passes.
 ```
 
-Start a fresh session with the Kanban toolset enabled. Use the profile assigned to the card. All calls require `board` (a named board other than `default`) and `task_id`.
+The calling agent judges the meaning of the update. The plugin ignores
+ordinary comments and repeated evidence. `kanban_manual_heartbeat` records a
+verified inspection without resetting the timer or renewing a claim.
 
-- `kanban_start`: mark a ready card as running. Save the returned `run_id`.
-- `kanban_pause`: pass the current `run_id` to park the card without a wake deadline. This does not stop a process.
-- `kanban_resume`: resume an indefinitely scheduled card and save the new `run_id`. If interrupted between unblocking and claiming, check whether the card is ready before using `kanban_start`.
-- `kanban_finish`: pass the current `run_id` and a nonempty, printable, single-line `summary`. URLs and Markdown links are allowed. Do not include `SCHEDULED_UNTIL` wake markers. Distinguish references from delivered PRs. Links do not replace required checks. Only finish verified work.
+**Hand off work.** `kanban_handoff` records a handoff but does not send an
+immediate message. The recipient's plugin can send a reminder after 15 minutes.
+The recipient uses `kanban_ack` with the run and handoff IDs to stop reminders.
+Delivery alone does not count as acknowledgement.
 
-Native claims still have an expiry timestamp. These tools do not renew claims or monitor processes. They reject managed workflows, goal mode and timed waits. Finish also rejects publication contracts, child links, or boards with pending todo, blocked or timed cards because native completion recalculates readiness across the board. Inspect the board on errors rather than forcing a transition.
+### Configure reminders
 
-## Test
+Use one multiplex Gateway launched from the default profile. Set
+`gateway.multiplex_profiles: true` and `plugins.isolation: in_process`.
+Set `kanban.orchestrator_profile` in the default profile and confirm that the
+Gateway serves the orchestrator and all recipients.
 
-From the project root, use a Python environment containing Hermes Agent:
+On each participating profile, set `plugins.entries.hermes-kanban-manual.settings.policy`.
+This example enables activity tools for one board:
+
+```yaml
+version: 2
+boards:
+  - board: example
+    tenant: example
+    activity_tools: true
+```
+
+Match the tenant to the cards. For delivery, each receiving profile needs an approved
+`allow_gateway_injection: true` setting and a `self_delivery.origin` pointing
+to a dedicated DM with a prior human message. Test routing and acknowledgement
+on a test board before enabling live reminders.
+
+## Development
+
+From the repository root, use an isolated environment with Hermes Agent and
+its dependencies installed. See the [CI workflow](.github/workflows/tests.yml)
+for the host version and setup.
 
 ```sh
-python -m unittest discover -s tests
+python -m unittest discover -s tests -p 'test_*.py' -v
+python -m unittest discover -s tests/host -p 'test_host_*.py' -v
 hermes plugins doctor . --ci
 ```
-
-The tests create a temporary board and use the current profile name. They do not require a running Gateway.

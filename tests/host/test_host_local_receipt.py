@@ -4731,6 +4731,487 @@ class HostLocalReceiptTests(unittest.TestCase):
                 gw.close()
                 stub.close()
 
+    def test_cr248_stopped_unheld_h1_no_reopen_or_init_lock_and_controls(self) -> None:
+        """CR248/5069936621: stopped instance after actual unheld H1 reservation must not reopen activity store, take init.lock, or inject; retains instance_stopped event and proven non-send via existing scan store; normal and ambiguous unheld crash/dedup controls persist and prevent duplicate sends without real delivery."""
+        import fcntl
+        from gateway import session_context
+        from hermes_cli import plugins as hplugins
+
+        ho = _import_mod("handoff")
+        hs = _import_mod("host_store")
+
+        class _SimulatedCrashAfterDeliver(BaseException):
+            pass
+
+        def _resolve_fd_path(fd_arg: object) -> str:
+            name = getattr(fd_arg, "name", None)
+            if isinstance(name, (str, bytes)):
+                return os.fsdecode(name)
+            try:
+                fileno = fd_arg if isinstance(fd_arg, int) else fd_arg.fileno()
+                return os.readlink(f"/proc/self/fd/{fileno}")
+            except Exception:
+                return ""
+
+        def _read_producer_rows(board_dir: Path, hid: str) -> list[tuple[object, ...]]:
+            act_path = board_dir / "hermes-kanban-manual" / "activity.db"
+            conn = sqlite3.connect(str(act_path))
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT attempt_id, attempt_number, outcome, proven_non_send, outcome_detail
+                    FROM sender_attempt_outcomes
+                    WHERE handoff_id = ?
+                    ORDER BY attempt_number ASC, attempt_id ASC
+                    """,
+                    (hid,),
+                ).fetchall()
+                return [tuple(r) for r in rows]
+            finally:
+                conn.close()
+
+        def _seed_due_unheld_h1(
+            board: str,
+            tenant: str,
+            task_id: str,
+            req_id: str,
+        ) -> tuple[Path, object, str, int]:
+            self._setup_standard_profiles(board=board, tenant=tenant, base_orch="orch")
+            bdir = self._create_board(board)
+            self._insert_running_card(
+                board,
+                task_id=task_id,
+                assignee="assignee",
+                tenant=tenant,
+                run_id=1,
+                started_at=BASE_TS,
+            )
+            clock = ho.SyntheticClock(BASE_TS + 100)
+            with hs.open_board_store(
+                board, open_ledger=False, open_activity=True, open_receiver=False
+            ) as bs:
+                assert bs.activity_store is not None
+                bs.activity_store.sync_task_state(
+                    board,
+                    tenant,
+                    task_id,
+                    1,
+                    "assignee",
+                    "running",
+                    "manual:assignee",
+                    None,
+                )
+                svc = ho.OfflineHandoffService(bs.activity_store, clock)
+                send_ctx = ho.PrincipalContext(
+                    principal_id="assignee",
+                    scope=ho.Scope(board, tenant, task_id, 1),
+                )
+                h_res = svc.create_handoff(
+                    send_ctx,
+                    ho.HandoffPayload(
+                        request_id=req_id,
+                        recipient_id="recipient",
+                        report_kind="decision",
+                        summary=f"cr248 {req_id}",
+                        completed="step 1",
+                        remaining="step 2",
+                        next_action="ack",
+                    ),
+                )
+                assert h_res.notification.attempt_id is not None
+                att1_id = h_res.notification.attempt_id
+                svc.record_attempt_result(
+                    send_ctx,
+                    handoff_id=h_res.handoff_id,
+                    attempt_id=att1_id,
+                    outcome="delivered_unacked",
+                    detail="init",
+                )
+            clock.advance(950)  # >= 900s cooldown so reminder attempt #2 is due
+            return bdir, clock, h_res.handoff_id, att1_id
+
+        # (1) Stopped instance after actual unheld H1 reservation:
+        #     0 reopen / 0 init.lock / 0 inject during stopped deliver(), while retaining
+        #     instance_stopped delivery event and attempt-bound proven non-send via scan store.
+        with self.subTest(case="stopped_unheld_h1_no_reopen_no_init_lock"):
+            _clear_host_caches()
+            board = "board-cr248-stop"
+            tenant = "t-cr248-stop"
+            task_id = "t_24800001"
+            bdir, clock, hid, att1_id = _seed_due_unheld_h1(
+                board, tenant, task_id, "req-cr248-stop"
+            )
+
+            marker = object()
+            hplugins.publish_gateway_message_host(marker, lambda **kw: False)
+            try:
+                stopped_flag = {"stopped": False}
+                in_deliver = {"active": False}
+                pre_deliver_open_calls = 0
+                in_deliver_open_calls = 0
+                delivery_open_calls = 0
+                pre_deliver_init_lock_flocks = 0
+                in_deliver_init_lock_flocks = 0
+                in_deliver_all_flocks = 0
+                inject_calls = 0
+
+                orig_hs_open = hs.open_board_store
+                orig_flock = fcntl.flock
+
+                def _spy_hs_open(*args, **kwargs):
+                    nonlocal pre_deliver_open_calls, in_deliver_open_calls
+                    if in_deliver["active"]:
+                        in_deliver_open_calls += 1
+                    else:
+                        pre_deliver_open_calls += 1
+                    return orig_hs_open(*args, **kwargs)
+
+                def _spy_flock(fd, op):
+                    nonlocal pre_deliver_init_lock_flocks, in_deliver_init_lock_flocks, in_deliver_all_flocks
+                    path = _resolve_fd_path(fd)
+                    is_init_lock = path.endswith("init.lock")
+                    if in_deliver["active"]:
+                        in_deliver_all_flocks += 1
+                        if is_init_lock:
+                            in_deliver_init_lock_flocks += 1
+                    elif is_init_lock:
+                        pre_deliver_init_lock_flocks += 1
+                    return orig_flock(fd, op)
+
+                def _spy_inject(*args, **kwargs):
+                    nonlocal inject_calls
+                    inject_calls += 1
+                    return False
+
+                with (
+                    patch.object(hs, "open_board_store", side_effect=_spy_hs_open),
+                    patch.object(fcntl, "flock", side_effect=_spy_flock),
+                ):
+                    ctx_recip, _, _, deliv_recip, eng_recip = self._build_instance(
+                        "recipient",
+                        clock=clock.now,
+                        stop_predicate=lambda: stopped_flag["stopped"],
+                    )
+                    eng_recip._open_board_store = _spy_hs_open
+
+                    def _spy_delivery_open(*args, **kwargs):
+                        nonlocal delivery_open_calls
+                        delivery_open_calls += 1
+                        return _spy_hs_open(*args, **kwargs)
+
+                    deliv_recip._open_board_store = _spy_delivery_open
+                    orig_deliver = deliv_recip.deliver
+                    captured_reqs: list[object] = []
+                    captured_outs: list[object] = []
+
+                    def _stop_then_deliver(req):
+                        captured_reqs.append(req)
+                        # Confirm board is genuinely unheld (no held activity store) at delivery time.
+                        self.assertNotIn(board, eng_recip.held_boards)
+                        self.assertIsNone(deliv_recip._held_activity_accessor(board))
+                        eng_recip.stop()
+                        stopped_flag["stopped"] = True
+                        in_deliver["active"] = True
+                        try:
+                            out = orig_deliver(req)
+                        finally:
+                            in_deliver["active"] = False
+                        captured_outs.append(out)
+                        return out
+
+                    eng_recip._delivery_sink = _stop_then_deliver
+                    with (
+                        patch.object(ctx_recip, "inject_message", side_effect=_spy_inject),
+                        self._enter_profile("recipient"),
+                    ):
+                        r_stop = eng_recip.run_boards()
+
+                # Confirm spies actively observed the real unheld scan open/init.lock before deliver().
+                self.assertGreaterEqual(pre_deliver_open_calls, 1)
+                self.assertGreaterEqual(pre_deliver_init_lock_flocks, 1)
+
+                # Discriminating assertions: stopped deliver() must NEVER reopen activity store, take init.lock, or inject.
+                self.assertEqual(delivery_open_calls, 0)
+                self.assertEqual(in_deliver_open_calls, 0)
+                self.assertEqual(in_deliver_init_lock_flocks, 0)
+                self.assertEqual(in_deliver_all_flocks, 0)
+                self.assertEqual(inject_calls, 0)
+
+                # Allocated attempt #2 and instance_stopped delivery outcome/event preserved.
+                self.assertEqual(len(captured_reqs), 1)
+                req2 = captured_reqs[0]
+                self.assertEqual(req2.kind, "h1_reminder")
+                self.assertEqual(req2.handoff_id, hid)
+                self.assertIs(type(req2.attempt_id), int)
+                self.assertGreater(req2.attempt_id, 0)
+                self.assertEqual(req2.attempt_number, 2)
+
+                self.assertEqual(len(captured_outs), 1)
+                out2 = captured_outs[0]
+                self.assertEqual(out2.status, "route_unavailable")
+                self.assertIs(out2.proven_non_send, True)
+                self.assertEqual(out2.reason, "instance_stopped")
+                self.assertIs(out2.live_receipt, False)
+
+                deliv_events = deliv_recip.drain_board_deliveries(board)
+                self.assertEqual(len(deliv_events), 1)
+                self.assertEqual(deliv_events[0]["kind"], "h1_reminder")
+                self.assertEqual(deliv_events[0]["handoff_id"], hid)
+                self.assertEqual(deliv_events[0]["attempt_number"], 2)
+                self.assertEqual(deliv_events[0]["status"], "route_unavailable")
+                self.assertEqual(deliv_events[0]["reason"], "instance_stopped")
+                self.assertEqual(deliv_events[0]["target"], "recipient")
+
+                adm = r_stop["boards"][board]["h1_scan"]["admitted"][0]
+                self.assertEqual(adm["attempt_id"], req2.attempt_id)
+                self.assertEqual(adm["attempt_number"], 2)
+                self.assertEqual(adm["delivery_status"], "route_unavailable")
+                self.assertEqual(adm["attempt_outcome"], "failed")
+                self.assertEqual(adm["attempt_detail"], "instance_stopped")
+
+                # Fresh reopen confirms attempt-bound proven non-send proof (via watchdog scan store) AND settlement.
+                producer_rows = _read_producer_rows(bdir, hid)
+                self.assertEqual(
+                    producer_rows,
+                    [
+                        (att1_id, 1, "delivered_unacked", 0, "init"),
+                        (req2.attempt_id, 2, "failed", 1, "instance_stopped"),
+                    ],
+                )
+                with hs.open_board_store(
+                    board, open_ledger=False, open_activity=True, open_receiver=False
+                ) as bs_fresh:
+                    assert bs_fresh.activity_store is not None
+                    atts_fresh = bs_fresh.activity_store.list_attempts(hid)
+                self.assertEqual(len(atts_fresh), 2)
+                self.assertEqual([a.attempt_number for a in atts_fresh], [1, 2])
+                self.assertEqual(atts_fresh[1].attempt_id, req2.attempt_id)
+                self.assertEqual(atts_fresh[1].status, "failed")
+                self.assertEqual(atts_fresh[1].outcome_detail, "instance_stopped")
+                self.assertIsNotNone(atts_fresh[1].resolved_at)
+            finally:
+                hplugins.clear_published_gateway_message_host(marker)
+
+        # (2) Normal accepted unheld H1 control + crash before watchdog settlement ->
+        #     HostDelivery._persist_h1_producer_outcome persists delivered_unacked;
+        #     fresh reopen reconciles without duplicate send (no real delivery).
+        with self.subTest(case="normal_unheld_h1_crash_dedup_control"):
+            _clear_host_caches()
+            board = "board-cr248-norm"
+            tenant = "t-cr248-norm"
+            task_id = "t_24800002"
+            bdir, clock, hid, att1_id = _seed_due_unheld_h1(
+                board, tenant, task_id, "req-cr248-norm"
+            )
+
+            marker = object()
+            hplugins.publish_gateway_message_host(marker, lambda **kw: False)
+            try:
+                ctx_r1, _, _, deliv_r1, eng_r1 = self._build_instance(
+                    "recipient", clock=clock.now
+                )
+                inject_calls_1 = 0
+
+                def _synthetic_accept_inject(content: str, role: str = "user", *, session_key=None, origin=None) -> bool:
+                    nonlocal inject_calls_1
+                    del role, session_key, origin
+                    inject_calls_1 += 1
+                    toks = session_context.set_session_vars(
+                        platform="slack",
+                        chat_id="C-SYN-RECIPIENT",
+                        session_id="sess-cr248-norm",
+                        profile="recipient",
+                    )
+                    try:
+                        pre_res = deliv_r1.on_pre_llm_call(
+                            session_id="sess-cr248-norm",
+                            turn_id="turn-norm-1",
+                            user_message=content,
+                            platform="slack",
+                        )
+                        self.assertIsInstance(pre_res, dict, pre_res)
+                        assert isinstance(pre_res, dict)
+                        m = re.search(r"KMW-RECEIPT/2 ([0-9a-f]{64})", str(pre_res.get("context", "")))
+                        self.assertIsNotNone(m, pre_res)
+                        assert m is not None
+                        deliv_r1.on_post_llm_call(
+                            session_id="sess-cr248-norm",
+                            turn_id="turn-norm-1",
+                            assistant_response=f"KMW-RECEIPT/2 {m.group(1)}",
+                        )
+                    finally:
+                        session_context.clear_session_vars(toks)
+                    return True
+
+                orig_deliver_1 = deliv_r1.deliver
+                captured_req_norm: list[object] = []
+
+                def _deliver_then_crash(req):
+                    captured_req_norm.append(req)
+                    self.assertIsNone(deliv_r1._held_activity_accessor(board))
+                    out = orig_deliver_1(req)
+                    self.assertEqual(out.status, "accepted", out)
+                    self.assertTrue(out.live_receipt, out)
+                    raise _SimulatedCrashAfterDeliver("crash before watchdog settlement")
+
+                eng_r1._delivery_sink = _deliver_then_crash
+                with (
+                    patch.object(ctx_r1, "inject_message", side_effect=_synthetic_accept_inject),
+                    self._enter_profile("recipient"),
+                    self.assertRaises(_SimulatedCrashAfterDeliver),
+                ):
+                    eng_r1.run_boards()
+
+                self.assertEqual(inject_calls_1, 1)
+                self.assertEqual(len(captured_req_norm), 1)
+                att2_id = captured_req_norm[0].attempt_id
+
+                # Fresh reopen before recovery: attempt #2 is still in_flight, but producer proof is already durable!
+                self.assertEqual(
+                    _read_producer_rows(bdir, hid),
+                    [
+                        (att1_id, 1, "delivered_unacked", 0, "init"),
+                        (att2_id, 2, "delivered_unacked", 0, "ok"),
+                    ],
+                )
+                with hs.open_board_store(
+                    board, open_ledger=False, open_activity=True, open_receiver=False
+                ) as bs_mid:
+                    assert bs_mid.activity_store is not None
+                    self.assertEqual(
+                        [a.status for a in bs_mid.activity_store.list_attempts(hid)],
+                        ["delivered_unacked", "in_flight"],
+                    )
+
+                eng_r1.shutdown()
+
+                # Fresh instance after restart within cooldown reconciles #2 -> delivered_unacked with ZERO duplicate send.
+                clock.advance(ho.REMINDER_COOLDOWN_SECONDS - 1)
+                ctx_r2, _, _, _, eng_r2 = self._build_instance("recipient", clock=clock.now)
+                inject_calls_2 = 0
+
+                def _spy_no_dup(*args, **kwargs):
+                    nonlocal inject_calls_2
+                    inject_calls_2 += 1
+                    return False
+
+                with (
+                    patch.object(ctx_r2, "inject_message", side_effect=_spy_no_dup),
+                    self._enter_profile("recipient"),
+                ):
+                    r_rec = eng_r2.run_boards()
+
+                h1_rec = r_rec["boards"][board]["h1_scan"]
+                self.assertTrue(h1_rec["ok"] and h1_rec["scanned"], h1_rec)
+                self.assertEqual(h1_rec["admitted"], [])
+                self.assertEqual(h1_rec["decisions"][hid]["reason"], "cooldown")
+                self.assertEqual(inject_calls_2, 0)
+                with hs.open_board_store(
+                    board, open_ledger=False, open_activity=True, open_receiver=False
+                ) as bs_after:
+                    assert bs_after.activity_store is not None
+                    atts_after = bs_after.activity_store.list_attempts(hid)
+                self.assertEqual(len(atts_after), 2)
+                self.assertEqual([a.attempt_id for a in atts_after][1], att2_id)
+                self.assertEqual(
+                    [a.status for a in atts_after],
+                    ["delivered_unacked", "delivered_unacked"],
+                )
+            finally:
+                hplugins.clear_published_gateway_message_host(marker)
+
+        # (3) Ambiguous unheld H1 control (inject raises -> unknown) + crash before watchdog settlement ->
+        #     HostDelivery._persist_h1_producer_outcome persists unknown;
+        #     fresh reopen past cooldown fences as unresolved_unknown with ZERO duplicate sends.
+        with self.subTest(case="ambiguous_unheld_h1_crash_dedup_control"):
+            _clear_host_caches()
+            board = "board-cr248-ambig"
+            tenant = "t-cr248-ambig"
+            task_id = "t_24800003"
+            bdir, clock, hid, att1_id = _seed_due_unheld_h1(
+                board, tenant, task_id, "req-cr248-ambig"
+            )
+
+            marker = object()
+            hplugins.publish_gateway_message_host(marker, lambda **kw: False)
+            try:
+                ctx_a1, _, _, deliv_a1, eng_a1 = self._build_instance(
+                    "recipient", clock=clock.now
+                )
+                inject_calls_a1 = 0
+
+                def _ambiguous_inject(*args, **kwargs):
+                    nonlocal inject_calls_a1
+                    inject_calls_a1 += 1
+                    raise RuntimeError("simulated ambiguous inject error")
+
+                orig_deliver_a1 = deliv_a1.deliver
+                captured_req_ambig: list[object] = []
+
+                def _deliver_ambig_then_crash(req):
+                    captured_req_ambig.append(req)
+                    self.assertIsNone(deliv_a1._held_activity_accessor(board))
+                    out = orig_deliver_a1(req)
+                    self.assertEqual(out.status, "unknown", out)
+                    self.assertIs(out.proven_non_send, False)
+                    raise _SimulatedCrashAfterDeliver("crash after ambiguous deliver")
+
+                eng_a1._delivery_sink = _deliver_ambig_then_crash
+                with (
+                    patch.object(ctx_a1, "inject_message", side_effect=_ambiguous_inject),
+                    self._enter_profile("recipient"),
+                    self.assertRaises(_SimulatedCrashAfterDeliver),
+                ):
+                    eng_a1.run_boards()
+
+                self.assertEqual(inject_calls_a1, 1)
+                self.assertEqual(len(captured_req_ambig), 1)
+                att2_id = captured_req_ambig[0].attempt_id
+
+                self.assertEqual(
+                    _read_producer_rows(bdir, hid),
+                    [
+                        (att1_id, 1, "delivered_unacked", 0, "init"),
+                        (att2_id, 2, "unknown", 0, "inject_exception:RuntimeError"),
+                    ],
+                )
+                eng_a1.shutdown()
+
+                # Fresh instance past cooldown reconciles #2 -> unknown and fences with ZERO duplicate sends.
+                clock.advance(ho.REMINDER_COOLDOWN_SECONDS + 50)
+                ctx_a2, _, _, _, eng_a2 = self._build_instance("recipient", clock=clock.now)
+                inject_calls_a2 = 0
+
+                def _spy_no_dup_ambig(*args, **kwargs):
+                    nonlocal inject_calls_a2
+                    inject_calls_a2 += 1
+                    return False
+
+                with (
+                    patch.object(ctx_a2, "inject_message", side_effect=_spy_no_dup_ambig),
+                    self._enter_profile("recipient"),
+                ):
+                    r_ambig = eng_a2.run_boards()
+
+                h1_ambig = r_ambig["boards"][board]["h1_scan"]
+                self.assertTrue(h1_ambig["ok"] and h1_ambig["scanned"], h1_ambig)
+                self.assertEqual(h1_ambig["admitted"], [])
+                self.assertEqual(h1_ambig["decisions"][hid]["reason"], "unresolved_unknown")
+                self.assertEqual(inject_calls_a2, 0)
+                with hs.open_board_store(
+                    board, open_ledger=False, open_activity=True, open_receiver=False
+                ) as bs_after:
+                    assert bs_after.activity_store is not None
+                    atts_after = bs_after.activity_store.list_attempts(hid)
+                self.assertEqual(len(atts_after), 2)
+                self.assertEqual(atts_after[1].attempt_id, att2_id)
+                self.assertEqual(
+                    [a.status for a in atts_after],
+                    ["delivered_unacked", "unknown"],
+                )
+            finally:
+                hplugins.clear_published_gateway_message_host(marker)
+
 
 if __name__ == "__main__":
     unittest.main()

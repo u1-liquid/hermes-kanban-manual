@@ -655,6 +655,7 @@ class HostDelivery:
             target: str | None = None,
             source: str | None = None,
             detail: str | None = None,
+            persist_outcome: bool = True,
         ) -> watchdog.DeliveryOutcome:
             out = watchdog.DeliveryOutcome(
                 status="route_unavailable",
@@ -662,7 +663,8 @@ class HostDelivery:
                 reason=reason,
                 live_receipt=False,
             )
-            self._persist_h1_producer_outcome(request, out)
+            if persist_outcome:
+                self._persist_h1_producer_outcome(request, out)
             self._record_delivery_event(
                 request=request,
                 target=target,
@@ -675,7 +677,11 @@ class HostDelivery:
 
         # Pre-check 1: engine stop predicate FIRST, before every other pre-check.
         if self._is_stopped():
-            return _refuse("instance_stopped", target=self._scope.owner)
+            return _refuse(
+                "instance_stopped",
+                target=self._scope.owner,
+                persist_outcome=False,
+            )
 
         # Pre-check 2: scope_ok() (1)-(4) with real reader.
         sres = self._check_scope(check_session=False)

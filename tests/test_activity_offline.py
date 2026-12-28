@@ -8767,6 +8767,322 @@ class ActivityOfflineTests(unittest.TestCase):
                 self.assertEqual(dispatched, [])
                 store2.close()
 
+    def test_cr248_manual_heartbeat_refreshed_inspection_uses_post_resolver_clock(
+        self,
+    ) -> None:
+        """CR248/5069936616: lazy heartbeat resolver runs once after owner/run/persona guards and uses post-resolver service clock for validation, storage, and result while preserving direct inspection and future rejection."""
+        from unittest.mock import patch
+
+        import handoff
+        import watchdog
+
+        # (a) Meaningful clock advancement during lock wait AND during lazy resolution with genuine issued inspection.
+        db_path = self._db_path("cr248_heartbeat_post_resolver_clock.sqlite3")
+        store = self._open_store(db_path)
+        store.seed_task(
+            board_id=SYN_BOARD,
+            tenant_id=SYN_TENANT,
+            task_id=SYN_TASK_HB,
+            current_manual_run_id=1,
+            owner_id=SYN_OWNER,
+            status="running",
+            claim_token="claim-cr248-hb",
+            eligible_recipients=(SYN_RECIPIENT,),
+            personas=(SYN_PERSONA, "registered-persona-bot"),
+        )
+        t0 = 1_700_680_000
+        clock = handoff.SyntheticClock(t0)
+        svc = handoff.OfflineHandoffService(store, clock)
+        owner_ctx = self._make_principal(SYN_OWNER, task_id=SYN_TASK_HB, manual_run_id=1)
+
+        refreshed_slot: list[object] = [None]
+        resolver_calls = [0]
+        wait_triggered = [False]
+        orig_tx = store.transaction
+
+        @contextlib.contextmanager
+        def _waiting_tx(*, write: bool):
+            if write and not wait_triggered[0]:
+                wait_triggered[0] = True
+                # Advance clock during write-lock wait and mint a genuine refreshed inspection at t_wait > t0.
+                clock.advance(45)
+                refreshed_slot[0] = svc.inspect_task_for_heartbeat(
+                    owner_ctx, summary="refreshed during write lock wait"
+                )
+            with orig_tx(write=write) as cur:
+                yield cur
+
+        def _lazy_resolver():
+            resolver_calls[0] += 1
+            # Advance clock again during inspection resolution itself (t_wait -> t_resolved).
+            clock.advance(30)
+            item = refreshed_slot[0]
+            refreshed_slot[0] = None
+            return item
+
+        runtime = watchdog.OfflineH1Runtime(
+            service=svc,
+            principal_resolver=lambda: owner_ctx,
+            inspection_resolver=_lazy_resolver,
+        )
+        ctx = _SyntheticPluginContext()
+        watchdog.register_h1_tools(ctx, offline_runtime=runtime)
+
+        hb_args = {
+            "board": SYN_BOARD,
+            "task_id": SYN_TASK_HB,
+            "run_id": 1,
+            "note": "alive after refreshed inspection",
+        }
+        with patch.object(store, "transaction", side_effect=_waiting_tx):
+            res = ctx.call("kanban_manual_heartbeat", hb_args)
+
+        t_wait = t0 + 45
+        t_resolved = t0 + 75
+        self.assertIs(res["ok"], True, res)
+        self.assertEqual(resolver_calls[0], 1)
+        self.assertIsNone(refreshed_slot[0])
+        hb = res["heartbeat"]
+        self.assertIs(hb["recorded"], True)
+        self.assertEqual(hb["heartbeat_count"], 1)
+        self.assertEqual(hb["inspected_at"], t_wait)
+        self.assertEqual(hb["recorded_at"], t_resolved)
+        self.assertEqual(hb["progress_seq"], 0)
+        self.assertIs(hb["advances_progress"], False)
+        self.assertIs(hb["implies_ack"], False)
+        self.assertIs(hb["renews_ttl"], False)
+
+        # Verify durable count and post-resolver timestamp on a fresh reopen.
+        reopen_check = self._open_store(db_path)
+        snap1 = reopen_check.get_task_snapshot(
+            board_id=SYN_BOARD, tenant_id=SYN_TENANT, task_id=SYN_TASK_HB
+        )
+        self.assertEqual(snap1.manual_heartbeat_count, 1)
+        self.assertEqual(snap1.last_manual_heartbeat_at, t_resolved)
+        reopen_check.close()
+
+        # (b) Direct _record_manual_heartbeat with before_write wait advancement AND resolver advancement.
+        wait2_triggered = [False]
+        slot2: list[object] = [None]
+        resolver2_calls = [0]
+
+        @contextlib.contextmanager
+        def _waiting_tx_2(*, write: bool):
+            if write and not wait2_triggered[0]:
+                wait2_triggered[0] = True
+                clock.advance(20)
+                slot2[0] = svc.inspect_task_for_heartbeat(
+                    owner_ctx, summary="refreshed before second write"
+                )
+            with orig_tx(write=write) as cur:
+                yield cur
+
+        def _before_write_advance(_cur) -> None:
+            clock.advance(25)
+
+        def _resolver2():
+            resolver2_calls[0] += 1
+            clock.advance(15)
+            item = slot2[0]
+            slot2[0] = None
+            return item
+
+        with patch.object(store, "transaction", side_effect=_waiting_tx_2):
+            res2 = svc._record_manual_heartbeat(
+                owner_ctx,
+                inspection_resolver=_resolver2,
+                note="second lazy heartbeat",
+                before_write=_before_write_advance,
+            )
+
+        t_insp2 = t_resolved + 20
+        t_rec2 = t_resolved + 60
+        self.assertTrue(res2.recorded)
+        self.assertEqual(resolver2_calls[0], 1)
+        self.assertEqual(res2.heartbeat_count, 2)
+        self.assertEqual(res2.inspected_at, t_insp2)
+        self.assertEqual(res2.recorded_at, t_rec2)
+        snap2 = store.get_task_snapshot(
+            board_id=SYN_BOARD, tenant_id=SYN_TENANT, task_id=SYN_TASK_HB
+        )
+        self.assertEqual(snap2.manual_heartbeat_count, 2)
+        self.assertEqual(snap2.last_manual_heartbeat_at, t_rec2)
+
+        # (c) Owner, stale-run, and registered-persona guard refusals must NOT consume lazy resolver or mutate DB.
+        store.seed_task(
+            board_id=SYN_BOARD,
+            tenant_id=SYN_TENANT,
+            task_id=SYN_TASK_VAL,
+            current_manual_run_id=2,
+            owner_id=SYN_OWNER,
+            status="running",
+            claim_token="claim-cr248-guard",
+            eligible_recipients=(SYN_RECIPIENT,),
+            personas=(SYN_PERSONA, "registered-persona-bot"),
+        )
+        owner_run2 = self._make_principal(SYN_OWNER, task_id=SYN_TASK_VAL, manual_run_id=2)
+        owner_run1 = self._make_principal(SYN_OWNER, task_id=SYN_TASK_VAL, manual_run_id=1)
+        other_run2 = self._make_principal(SYN_OTHER, task_id=SYN_TASK_VAL, manual_run_id=2)
+        reg_persona_run2 = self._make_principal(
+            "registered-persona-bot", task_id=SYN_TASK_VAL, manual_run_id=2
+        )
+
+        guarded_insp = svc.inspect_task_for_heartbeat(
+            owner_run2, summary="unconsumed until guards pass"
+        )
+        guarded_slot: list[object] = [guarded_insp]
+        guarded_calls = [0]
+        active_principal = [owner_run1]
+
+        def _guarded_resolver():
+            guarded_calls[0] += 1
+            item = guarded_slot[0]
+            guarded_slot[0] = None
+            return item
+
+        rt_guard = watchdog.OfflineH1Runtime(
+            service=svc,
+            principal_resolver=lambda: active_principal[0],
+            inspection_resolver=_guarded_resolver,
+        )
+        ctx_guard = _SyntheticPluginContext()
+        watchdog.register_h1_tools(ctx_guard, offline_runtime=rt_guard)
+
+        before_guards = self._capture_db_state(db_path)
+
+        # Stale run refusal -> resolver not consumed.
+        active_principal[0] = owner_run1
+        res_stale = ctx_guard.call(
+            "kanban_manual_heartbeat",
+            {"board": SYN_BOARD, "task_id": SYN_TASK_VAL, "run_id": 1, "note": "stale"},
+        )
+        self.assertIs(res_stale["ok"], False)
+        self.assertEqual(res_stale["code"], "stale_run")
+        self.assertEqual(guarded_calls[0], 0)
+        self.assertIs(guarded_slot[0], guarded_insp)
+
+        # Wrong owner refusal -> resolver not consumed.
+        active_principal[0] = other_run2
+        res_other = ctx_guard.call(
+            "kanban_manual_heartbeat",
+            {"board": SYN_BOARD, "task_id": SYN_TASK_VAL, "run_id": 2, "note": "wrong owner"},
+        )
+        self.assertIs(res_other["ok"], False)
+        self.assertEqual(res_other["code"], "unauthorized")
+        self.assertEqual(guarded_calls[0], 0)
+        self.assertIs(guarded_slot[0], guarded_insp)
+
+        # In-transaction registered persona refusal -> resolver not consumed.
+        active_principal[0] = reg_persona_run2
+        res_persona = ctx_guard.call(
+            "kanban_manual_heartbeat",
+            {"board": SYN_BOARD, "task_id": SYN_TASK_VAL, "run_id": 2, "note": "persona"},
+        )
+        self.assertIs(res_persona["ok"], False)
+        self.assertEqual(res_persona["code"], "validation_error")
+        self.assertEqual(guarded_calls[0], 0)
+        self.assertIs(guarded_slot[0], guarded_insp)
+        self.assertEqual(self._capture_db_state(db_path), before_guards)
+
+        # Rightful owner + current run now consumes the unconsumed single-use slot ONCE.
+        clock.advance(12)
+        t_guard_ok = clock.now()
+        active_principal[0] = owner_run2
+        res_ok_after_guards = ctx_guard.call(
+            "kanban_manual_heartbeat",
+            {"board": SYN_BOARD, "task_id": SYN_TASK_VAL, "run_id": 2, "note": "owner ok"},
+        )
+        self.assertIs(res_ok_after_guards["ok"], True, res_ok_after_guards)
+        self.assertEqual(guarded_calls[0], 1)
+        self.assertIsNone(guarded_slot[0])
+        self.assertEqual(res_ok_after_guards["heartbeat"]["heartbeat_count"], 1)
+        self.assertEqual(res_ok_after_guards["heartbeat"]["recorded_at"], t_guard_ok)
+        self.assertEqual(res_ok_after_guards["heartbeat"]["inspected_at"], guarded_insp.inspected_at)
+
+        # (d) Direct record_manual_heartbeat with injected clock is preserved.
+        clock.advance(17)
+        direct_insp = svc.inspect_task_for_heartbeat(owner_run2, summary="direct check")
+        clock.advance(9)
+        t_direct = clock.now()
+        direct_res = svc.record_manual_heartbeat(
+            owner_run2, inspection=direct_insp, note="direct injected clock"
+        )
+        self.assertTrue(direct_res.recorded)
+        self.assertEqual(direct_res.heartbeat_count, 2)
+        self.assertEqual(direct_res.recorded_at, t_direct)
+        self.assertEqual(direct_res.inspected_at, direct_insp.inspected_at)
+        snap_direct = store.get_task_snapshot(
+            board_id=SYN_BOARD, tenant_id=SYN_TENANT, task_id=SYN_TASK_VAL
+        )
+        self.assertEqual(snap_direct.manual_heartbeat_count, 2)
+        self.assertEqual(snap_direct.last_manual_heartbeat_at, t_direct)
+
+        # (e) Real future inspection fails closed with ZERO DB write on both lazy-resolver and direct paths.
+        skew_db_path = self._db_path("cr248_heartbeat_real_future.sqlite3")
+        skew_store = self._open_store(skew_db_path)
+        skew_store.seed_task(
+            board_id=SYN_BOARD,
+            tenant_id=SYN_TENANT,
+            task_id=SYN_TASK_HB,
+            current_manual_run_id=1,
+            owner_id=SYN_OWNER,
+            status="running",
+            claim_token="claim-cr248-future",
+        )
+
+        class _SkewableClock:
+            def __init__(self, initial: int) -> None:
+                self._now = initial
+
+            def now(self) -> int:
+                return self._now
+
+            def set(self, value: int) -> None:
+                self._now = value
+
+        skew_clock = _SkewableClock(t0 + 500)
+        skew_svc = handoff.OfflineHandoffService(skew_store, skew_clock)
+        # Issue a genuinely service-issued inspection at t0 + 500, then wind service clock back to t0 + 400
+        # so the inspection is genuinely in the future relative to post-resolver service clock.
+        genuine_future_insp = skew_svc.inspect_task_for_heartbeat(
+            owner_ctx, summary="genuinely issued ahead of skewed clock"
+        )
+        skew_clock.set(t0 + 400)
+        before_future = self._capture_db_state(skew_db_path)
+
+        # Lazy-resolver path rejects genuinely issued future inspection with no write.
+        future_resolver_calls = [0]
+
+        def _future_resolver():
+            future_resolver_calls[0] += 1
+            return genuine_future_insp
+
+        rt_future = watchdog.OfflineH1Runtime(
+            service=skew_svc,
+            principal_resolver=lambda: owner_ctx,
+            inspection_resolver=_future_resolver,
+        )
+        ctx_future = _SyntheticPluginContext()
+        watchdog.register_h1_tools(ctx_future, offline_runtime=rt_future)
+        res_future_lazy = ctx_future.call("kanban_manual_heartbeat", hb_args)
+        self.assertIs(res_future_lazy["ok"], False)
+        self.assertEqual(res_future_lazy["code"], "validation_error")
+        self.assertIn("future", str(res_future_lazy["error"]).lower())
+        self.assertEqual(future_resolver_calls[0], 1)
+        self.assertEqual(self._capture_db_state(skew_db_path), before_future)
+
+        # Direct path also rejects genuinely issued future inspection with no write.
+        with self.assertRaisesRegex(handoff.ValidationError, "future"):
+            skew_svc.record_manual_heartbeat(
+                owner_ctx, inspection=genuine_future_insp, note="direct future"
+            )
+        self.assertEqual(self._capture_db_state(skew_db_path), before_future)
+        snap_future = skew_store.get_task_snapshot(
+            board_id=SYN_BOARD, tenant_id=SYN_TENANT, task_id=SYN_TASK_HB
+        )
+        self.assertEqual(snap_future.manual_heartbeat_count, 0)
+        self.assertIsNone(snap_future.last_manual_heartbeat_at)
+
 
 if __name__ == "__main__":
     unittest.main()

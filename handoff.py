@@ -3165,9 +3165,10 @@ class OfflineHandoffService:
     ) -> HeartbeatResult:
         _validate_context(ctx)
         scope = ctx.scope
-        now = self._clock.now()
+        now: int | None = None
         validated_inspection: SyntheticInspection | None = None
         if inspection_resolver is None:
+            now = self._clock.now()
             validated_inspection = self._validate_heartbeat_inspection(
                 ctx, inspection, now=now
             )
@@ -3189,10 +3190,13 @@ class OfflineHandoffService:
             if task["owner_id"] != ctx.principal_id:
                 raise AuthorizationError("only current task owner may record manual heartbeat")
             if inspection_resolver is not None:
+                resolved_inspection = inspection_resolver()
+                now = self._clock.now()
                 validated_inspection = self._validate_heartbeat_inspection(
-                    ctx, inspection_resolver(), now=now
+                    ctx, resolved_inspection, now=now
                 )
             assert validated_inspection is not None
+            assert now is not None
             if not self._has_issued_inspection(
                 validated_inspection, actor_id=ctx.principal_id, scope=scope
             ):

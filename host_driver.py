@@ -893,7 +893,8 @@ class HostDriverEngine:
                 scanner_id=scanner_id,
                 approved_scopes=policy.approved_scopes(),
                 clock=self._clock,
-                snapshot_provider=snapshot_provider,
+                snapshot_provider=lambda: tuple(s for s in snapshot_provider()
+                                                if s.task.assignee == owner and s.tenant is not None),
                 snapshot_revalidator=snapshot_revalidator,
                 route_resolver=_runner_route_resolver if self._route_resolver is not None else None,
                 delivery_sink=self._delivery_sink,
@@ -1069,11 +1070,7 @@ class HostDriverEngine:
         owner: str,
         policy: host_policy.HostPolicy,
     ) -> dict[str, Any]:
-        """H1-only sub-step for an unheld policy slug with a non-null tenant scope.
-
-        Takes no runner.lock, no ledger lease, no ledger connection, and never calls
-        the orchestrator resolver.
-        """
+        """Scan the claimant's own episodes independently of board-wide H1 routing."""
         now_ts = self._safe_now()
         if now_ts is None:
             return {
@@ -1087,6 +1084,13 @@ class HostDriverEngine:
                 "h1_card_reasons": {},
             }
 
+        snapshot_provider = self._snapshot_provider_factory(slug)
+        running_snaps = tuple(snapshot_provider())
+        owned = ()
+        if self._orchestrator_resolver.resolve(slug).status == 'mapped':
+            owned = tuple(s for s in running_snaps if s.task.assignee == owner and s.tenant is not None)
+        if not owned and policy.self_delivery is None:
+            return {}
         board_store = self._open_board_store(
             slug,
             open_ledger=False,
@@ -1096,9 +1100,7 @@ class HostDriverEngine:
         try:
             board_store.check_board_identity()
             assert board_store.activity_store is not None
-            snapshot_provider = self._snapshot_provider_factory(slug)
             snapshot_revalidator = self._snapshot_revalidator_factory(slug)
-            running_snaps = tuple(snapshot_provider())
             proj = project_board_task_states(
                 slug=slug,
                 policy=policy,
@@ -1131,6 +1133,33 @@ class HostDriverEngine:
                 mint_holder[0] = minted
                 return minted.runtimes
 
+            owner_result = {}
+            if owned:
+                # The board lock may be held by another profile. The shared
+                # ledger fences this owner's scan and deduplicates by episode.
+                try:
+                    with self._open_board_store(
+                        slug, open_ledger=True, open_activity=False, open_receiver=False
+                    ) as ledger_store:
+                        ledger_store.check_board_identity()
+                        runtime = watchdog.OfflineScanRuntime(
+                            ledger=ledger_store.ledger, shard_id=f"kmw:{slug}:{owner}",
+                            scanner_id=f"{owner}:{self._instance_id}", approved_scopes=policy.approved_scopes(),
+                            clock=self._clock, snapshot_provider=lambda: owned,
+                            snapshot_revalidator=snapshot_revalidator, route_resolver=self._route_resolver,
+                            delivery_sink=self._delivery_sink, dispatcher_guard=self._dispatcher_guard,
+                            h1_runtimes=(watchdog.OfflineH1Runtime(service=board_service, principal_resolver=lambda: None),),
+                        )
+                        coord = self._coordinator_factory(scan_runtime=runtime)
+                        try:
+                            owner_result['owner_scan'] = coord.scan_once(respect_cadence=False)
+                        finally:
+                            coord.shutdown(blocking=True)
+                except Exception:
+                    logger.exception('Owner scan failed for board=%s', slug)
+                    owner_result['owner_scan'] = {'ok': False, 'code': 'owner_scan_failed'}
+            if policy.self_delivery is None:
+                return owner_result
             narrow_rt = NarrowH1ScanRuntime(
                 clock=self._clock,
                 dispatcher_guard=self._dispatcher_guard,
@@ -1143,6 +1172,7 @@ class HostDriverEngine:
                 h1_runtime_provider=_h1_provider,
             )
             return {
+                **owner_result,
                 "h1_scan": h1_res,
                 "projection": proj.to_dict(),
                 "h1_card_reasons": dict(mint_holder[0].card_reasons),
@@ -1357,9 +1387,9 @@ class HostDriverEngine:
                     "orchestrator_source": orch_res.source,
                 }
 
-        # Phase 2: H1-only sub-step for unheld policy slugs with a non-null tenant scope.
+        # Phase 2: local claims and independent handoffs on unheld boards.
         for slug in enumerated_slugs:
-            if monitoring or self._stopped:
+            if self._stopped:
                 break
             if slug in self._held_boards:
                 continue
@@ -1371,6 +1401,8 @@ class HostDriverEngine:
             try:
                 h1_out = self._run_unheld_h1_board(slug, owner=owner, policy=policy)
                 base_entry.update(h1_out)
+                if self._delivery_records_provider is not None:
+                    base_entry['deliveries'] = list(self._delivery_records_provider(slug))
                 board_results[slug] = base_entry
             except host_board.HostBoardError as exc:
                 base_entry["h1_scan"] = {
@@ -2203,12 +2235,9 @@ def wire_host_driver(ctx: Any) -> HostDriverRegistration:
 
     if policy.self_delivery is None:
         has_tenant = any(entry.tenant is not None for entry in policy.boards)
-        if has_tenant:
-            logger.warning(
-                "self_delivery_unconfigured: owner=%s configured with tenant boards without self_delivery",
-                owner,
-            )
         if not has_tenant or not _monitor_allowed(ctx):
+            if has_tenant:
+                logger.warning('self_delivery_unconfigured: no Gateway injection consent for owner=%s', owner)
             tool_runtime = build_host_tool_runtime(scope=scope, engine=None, delivery=None)
             return HostDriverRegistration(
                 registered=False, owner=owner, platform=None,
@@ -2233,7 +2262,7 @@ def wire_host_driver(ctx: Any) -> HostDriverRegistration:
         st = engine_ref[0]._held_boards.get(slug)
         return None if st is None else st.board_store.activity_store
 
-    delivery = None if policy.self_delivery is None else host_delivery.HostDelivery(
+    delivery = host_delivery.HostDelivery(
         scope=scope,
         self_delivery=policy.self_delivery,
         stop_predicate=_engine_stopped,
@@ -2250,10 +2279,15 @@ def wire_host_driver(ctx: Any) -> HostDriverRegistration:
     engine_ref.append(engine)
     driver = HostAsyncDriver(engine=engine, scope=scope)
 
-    def _kmw_platform_factory(native: Any, adapter: Any, *, connected_platform: str = platform or "slack") -> None:
+    def _kmw_platform_factory(native: Any, adapter: Any, *, connected_platform: str | None = None) -> None:
         del native
         if driver.stopped:
             return
+        if connected_platform is None:
+            transport = getattr(adapter, 'platform', None)
+            connected_platform = getattr(transport, 'value', transport) or platform
+            if not connected_platform:
+                return
         connect_scope = host_policy.scope_ok(
             scope,
             at_register=True,
@@ -2268,6 +2302,7 @@ def wire_host_driver(ctx: Any) -> HostDriverRegistration:
             )
             return
         driver._adapters[connected_platform] = adapter
+        delivery._adapters = driver._adapters
         if driver.task is not None:
             return
         coro = driver.run(adapter)
@@ -2287,11 +2322,15 @@ def wire_host_driver(ctx: Any) -> HostDriverRegistration:
     def host_unload() -> None:
         driver.unload()
 
-    if platform is None:
-        ctx.register_platform_handler("slack", _kmw_platform_factory)
-        ctx.register_platform_handler("a2a", partial(_kmw_platform_factory, connected_platform="a2a"))
-    else:
-        ctx.register_platform_handler(platform, _kmw_platform_factory)
+    # Host connect callbacks are registered by name, not by wildcard. Include
+    # deferred plugin transports without loading their SDKs.
+    from gateway.config import Platform
+    from gateway.platform_registry import platform_registry
+
+    names = {p.value for p in Platform} | platform_registry.registered_names()
+    for target in dict.fromkeys((platform, *sorted(names))):
+        if target:
+            ctx.register_platform_handler(target, partial(_kmw_platform_factory, connected_platform=target))
     register_hook = getattr(ctx, "register_hook", None)
     if delivery is not None and callable(register_hook):
         register_hook("pre_llm_call", delivery.on_pre_llm_call)

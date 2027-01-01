@@ -27,6 +27,27 @@ def require(condition, message):
         raise Refused(message)
 
 
+def _bind_claim(conn, owner, run):
+    from gateway.session_context import bound_session_env, bound_session_key
+
+    key = bound_session_key()
+    sid = bound_session_env('HERMES_SESSION_ID')
+    platform = bound_session_env('HERMES_SESSION_PLATFORM')
+    if (not key or not sid or not platform
+            or bound_session_env('HERMES_SESSION_PROFILE') not in ('', owner)):
+        return
+    # The creator session belongs to the task, not to this claim. Never replace
+    # metadata written by another producer between the claim and readback.
+    with db.write_txn(conn):
+        conn.execute(
+            "UPDATE task_runs SET metadata=? WHERE id=? AND task_id=? AND profile=? "
+            "AND status='running' AND ended_at IS NULL AND claim_lock=? AND metadata IS NULL "
+            "AND EXISTS (SELECT 1 FROM tasks WHERE id=? AND current_run_id=task_runs.id)",
+            (json.dumps({'manual_session': [key, sid, platform]}), run.id, run.task_id,
+             owner, run.claim_lock, run.task_id),
+        )
+
+
 def change(conn, action, args):
     key = args['task_id']
     owner = current_profile_name('')
@@ -73,6 +94,7 @@ def change(conn, action, args):
             and run_row.profile == owner,
             'Run readback mismatch',
         )
+        _bind_claim(conn, owner, run_row)
     else:
         require(not after.current_run_id and after.scheduled_until is None, 'Unexpected active run or timer')
     return dict(ok=True, board=args['board'], task_id=key, status=after.status, run_id=after.current_run_id)

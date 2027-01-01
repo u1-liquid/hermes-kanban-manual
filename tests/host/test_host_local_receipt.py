@@ -167,7 +167,11 @@ class _LoopbackOpenAIStub:
                 else:
                     m = re.search(r"KMW-RECEIPT/2 ([0-9a-f]{64})", joined_user)
                     receipt_hex = m.group(1) if m else None
-                    if mode == "echo_receipt" and receipt_hex:
+                    check = re.search(r'board=(\S+) task_id=(\S+) run_id=(\d+) assignee=', joined_user)
+                    tool_result = next((m for m in messages if m.get('role') == 'tool'), None)
+                    if mode == 'inspect':
+                        content = 'Status checked.' if tool_result else 'Ordinary reply.'
+                    elif mode == "echo_receipt" and receipt_hex:
                         content = f"Inspected card.\nKMW-RECEIPT/2 {receipt_hex}"
                     elif mode == "missing_receipt":
                         content = "Inspected card; no receipt line included."
@@ -195,6 +199,11 @@ class _LoopbackOpenAIStub:
                         "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
                     }
 
+                if mode == 'inspect' and check and not tool_result:
+                    call = {'id': 'call_status', 'type': 'function', 'function': {
+                        'name': 'kanban_show', 'arguments': json.dumps({'board': check[1], 'task_id': check[2]})}}
+                    resp_obj['choices'][0].update(message={'role': 'assistant', 'tool_calls': [call]},
+                                                  finish_reason='tool_calls')
                 if status_code == 200 and is_stream:
                     chunk1 = {
                         "id": "chatcmpl-stub",
@@ -217,6 +226,9 @@ class _LoopbackOpenAIStub:
                         "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                         "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
                     }
+                    if mode == 'inspect' and check and not tool_result:
+                        chunk1['choices'][0]['delta'] = {'role': 'assistant', 'tool_calls': [dict(call, index=0)]}
+                        chunk2['choices'][0]['finish_reason'] = 'tool_calls'
                     sse = (
                         f"data: {json.dumps(chunk1)}\n\n"
                         f"data: {json.dumps(chunk2)}\n\n"
@@ -273,7 +285,7 @@ class _RealHostGatewayHarness:
     ) -> None:
         from gateway.config import Platform
         from gateway.run_plugin_injection import GatewayPluginInjectionMixin
-        from gateway.session import SessionSource
+        from gateway.session import AsyncSessionStore, GatewayConfig, SessionSource, SessionStore
         from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
         self._hermes_home = hermes_home
@@ -313,7 +325,8 @@ class _RealHostGatewayHarness:
                     harness.dispatched_events.append(
                         (self.profile, self.platform.value, event.text)
                     )
-                session_id = f"sess-{self.profile}-{self.platform.value}-{event.source.chat_id}"
+                meta = event.metadata or {}
+                session_id = meta.get('gateway_session_id') or f"sess-{self.profile}-{self.platform.value}-{event.source.chat_id}"
                 done_evt = threading.Event()
                 loop = asyncio.get_running_loop()
                 fut = loop.create_future()
@@ -326,6 +339,7 @@ class _RealHostGatewayHarness:
                             platform=self.platform.value,
                             chat_id=event.source.chat_id,
                             session_id=session_id,
+                            session_key=meta.get('gateway_session_key'),
                             event_text=event.text,
                             turn_num=turn_num,
                             done_evt=done_evt,
@@ -352,8 +366,13 @@ class _RealHostGatewayHarness:
                 self._gateway_loop = loop
                 self._background_tasks: set[asyncio.Task] = set()
                 self._plugin_injection_context = None
-                self.config = types.SimpleNamespace(multiplex_profiles=True)
+                self.config = GatewayConfig(multiplex_profiles=True)
+                self.session_store = SessionStore(hermes_home / 'sessions', self.config)
+                self.async_session_store = AsyncSessionStore(self.session_store)
                 self._adapters: dict[tuple[str, Platform], _ProfileAdapter] = {}
+
+            def _restored_source(self, entry):
+                return entry.origin
 
             def _served_profile_for_home(self, home: Path | None) -> str | None:
                 if home is None:
@@ -466,6 +485,7 @@ class _RealHostGatewayHarness:
         platform: str,
         chat_id: str,
         session_id: str,
+        session_key: str | None = None,
         event_text: str,
         turn_num: int,
         done_evt: threading.Event | None = None,
@@ -479,6 +499,7 @@ class _RealHostGatewayHarness:
             platform=platform,
             chat_id=chat_id,
             session_id=session_id,
+            session_key=session_key,
             profile=profile,
         )
         try:
@@ -495,7 +516,7 @@ class _RealHostGatewayHarness:
                 skip_memory=True,
                 skip_background_review=True,
                 enabled_toolsets=[],
-                max_iterations=2,
+                max_iterations=3,
             )
             agent._persist_disabled = False
             with self._lock:
@@ -559,6 +580,8 @@ class _RealHostGatewayHarness:
         for t in threads:
             rem = max(0.0, deadline - time.monotonic())
             t.join(timeout=rem)
+            if t.is_alive():
+                raise TimeoutError('Agent turn did not finish')
 
     def close(self) -> None:
         self.clear()
@@ -578,6 +601,7 @@ class _RealHostGatewayHarness:
             self._loop.call_soon_threadsafe(self._loop.stop)
             self._thread.join(timeout=10.0)
             self._loop.close()
+            self._runner.session_store.close_all_db_handles()
 
 
 class HostLocalReceiptTests(unittest.TestCase):
@@ -776,6 +800,32 @@ class HostLocalReceiptTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def _claim(self, slug, task_id, tenant, run_id=1, assignee='orch', started_at=BASE_TS):
+        from gateway import session, session_context
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        store = session.SessionStore(self._hermes_home / 'sessions', session.GatewayConfig(multiplex_profiles=True))
+        try:
+            source = session.SessionSource(session.Platform.SLACK, 'D00000002', user_id='U00000002', profile=assignee)
+            entry = store.get_or_create_session(source)
+        finally:
+            store.close_all_db_handles()
+        with self._enter_profile(assignee), connect_closing(board=slug) as conn:
+            conn.execute("INSERT INTO tasks(id,title,status,assignee,tenant,created_at) VALUES (?,?,'ready',?,?,?)",
+                         (task_id, task_id, assignee, tenant, started_at))
+            conn.commit()
+            tokens = session_context.set_session_vars(platform='slack', chat_id=source.chat_id, profile=assignee,
+                                                      session_key=entry.session_key, session_id=entry.session_id)
+            try:
+                with patch('time.time', return_value=started_at):
+                    result = _load_package().change(conn, 'start', dict(board=slug, task_id=task_id))
+                self.assertEqual(result['run_id'], run_id)
+                with patch('time.time', return_value=started_at + 600):
+                    self.assertTrue(_load_package().db.heartbeat_claim(conn, task_id, claimer='manual:' + assignee))
+            finally:
+                session_context.clear_session_vars(tokens)
+        return entry
+
     def _make_real_ctx(self, profile: str):
         from hermes_cli import plugins as hplugins
         from hermes_cli.plugins_manifest import PluginManifest
@@ -909,8 +959,8 @@ class HostLocalReceiptTests(unittest.TestCase):
 
     # ── Stale-card verified check detector ─────────────────────────────────
 
-    def test_stale_card_one_verified_check_to_orchestrator_via_inject(self) -> None:
-        """Stale-card detector: 600s -> 0 checks; 1200s -> 1 verified check in orch's model input via real inject+AIAgent, 0 in assignee/recipient/other, live_receipt=True, ledger enabled, board digest unchanged, no workers, no original-session delivery, exact pre_llm_call user_message pinned."""
+    def test_stale_card_one_verified_check_to_claimant_via_inject(self) -> None:
+        """Only the claiming session gets the verified context; the observer holds the same board."""
         from hermes_cli import kanban_db
 
         ho = _import_mod("handoff")
@@ -919,14 +969,7 @@ class HostLocalReceiptTests(unittest.TestCase):
 
         served = self._setup_standard_profiles(board="board-lr", tenant="t-lr", base_orch="orch")
         bdir = self._create_board("board-lr")
-        self._insert_running_card(
-            "board-lr",
-            task_id="t_10000001",
-            assignee="assignee",
-            tenant="t-lr",
-            run_id=1,
-            started_at=BASE_TS,
-        )
+        self._claim('board-lr', 't_10000001', 't-lr', assignee='assignee')
         board_db_path = kanban_db.kanban_db_path("board-lr")
         digest_before = _file_sha256(board_db_path)
 
@@ -941,14 +984,14 @@ class HostLocalReceiptTests(unittest.TestCase):
         gw.publish()
 
         clock = ho.SyntheticClock(BASE_TS + 600)
-        ctx_orch, _, _, deliv_orch, eng_orch = self._build_instance("orch", clock=clock.now)
-        _, _, _, _, eng_assignee = self._build_instance("assignee", clock=clock.now)
+        _, _, _, _, eng_orch = self._build_instance("orch", clock=clock.now)
+        ctx_owner, _, _, delivery, eng_assignee = self._build_instance("assignee", clock=clock.now)
         _, _, _, _, eng_recip = self._build_instance("recipient", clock=clock.now)
         _, _, _, _, eng_other = self._build_instance("other", clock=clock.now)
 
-        # Capture exact user_message text observed at pre_llm_call in orch's real PluginManager.
+        # Observe the claimant's actual pre_llm_call input.
         observed_pre_user_msgs: list[str] = []
-        ctx_orch.register_hook(
+        ctx_owner.register_hook(
             "pre_llm_call",
             lambda **kw: (observed_pre_user_msgs.append(kw.get("user_message")), None)[1],
         )
@@ -957,15 +1000,26 @@ class HostLocalReceiptTests(unittest.TestCase):
         with self._enter_profile("orch"):
             r600 = eng_orch.run_boards()
         self.assertTrue(r600["boards"]["board-lr"]["ok"], r600)
+        with self._enter_profile('assignee'):
+            self.assertTrue(eng_assignee.run_boards()['boards']['board-lr']['ok'])
         self.assertEqual(stub.requests, [])
 
-        # 2. At 1200 s (>= 900 s threshold): EXACTLY ONE verified check in orch's model input.
+        # At 1200 s only the claimant can deliver, despite the observer's hold.
         clock.advance(600)
+        from concurrent.futures import ThreadPoolExecutor
+        ready = threading.Barrier(2, timeout=10)
+
+        def scan(profile, engine):
+            with self._enter_profile(profile):
+                ready.wait()
+                return engine.run_boards()
+
         with self.assertLogs(hd_mod.__name__, level="INFO") as delivery_logs:
-            with self._enter_profile("orch"):
-                r1200 = eng_orch.run_boards()
-            with self._enter_profile("assignee"):
-                eng_assignee.run_boards()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                observer = pool.submit(scan, 'orch', eng_orch)
+                claimant = pool.submit(scan, 'assignee', eng_assignee)
+                self.assertTrue(observer.result()['boards']['board-lr']['held'])
+                r1200 = claimant.result()
             with self._enter_profile("recipient"):
                 eng_recip.run_boards()
             with self._enter_profile("other"):
@@ -973,7 +1027,7 @@ class HostLocalReceiptTests(unittest.TestCase):
 
         b_res = r1200["boards"]["board-lr"]
         self.assertTrue(b_res["ok"], b_res)
-        cards = b_res["scan"]["cards"]
+        cards = b_res["owner_scan"]["cards"]
         self.assertEqual(len(cards), 1)
         card_rep = cards[0]
         self.assertEqual(card_rep["delivery_status"], "accepted")
@@ -982,17 +1036,18 @@ class HostLocalReceiptTests(unittest.TestCase):
         self.assertEqual(card_rep["recipient_id"], "assignee")  # watchdog keeps card assignee
 
         # Independent model-input proof from the loopback HTTP server:
-        self.assertEqual(len(stub.requests_for_profile("orch")), 1)
-        self.assertEqual(stub.requests_for_profile("assignee"), [])
+        gw.wait_idle()
+        self.assertEqual(len(stub.requests_for_profile("assignee")), 1)
+        self.assertEqual(stub.requests_for_profile("orch"), [])
         self.assertEqual(stub.requests_for_profile("recipient"), [])
         self.assertEqual(stub.requests_for_profile("other"), [])
         self.assertEqual(stub.requests_for_profile("default"), [])
 
-        orch_model_input = stub.requests_for_profile("orch")[0]["user_text"]
-        self.assertIn("KMW-CHECK/2 kind=stale ", orch_model_input)
-        self.assertIn("orch=orch src=base", orch_model_input)
-        self.assertIn("KMW-RECEIPT/2 ", orch_model_input)
-        self.assertIn("t_10000001", orch_model_input)
+        model_input = stub.requests_for_profile("assignee")[0]["user_text"]
+        self.assertIn("KMW-CHECK/2 kind=stale ", model_input)
+        self.assertNotIn("orch=orch", model_input)
+        self.assertNotIn("KMW-RECEIPT/2 ", model_input)
+        self.assertIn("t_10000001", model_input)
 
         # Exact-line user_message at pre_llm_call matches one-line payload.
         self.assertEqual(len(observed_pre_user_msgs), 1)
@@ -1000,19 +1055,19 @@ class HostLocalReceiptTests(unittest.TestCase):
         self.assertIsNotNone(parsed, f"Observed pre_llm_call user_message did not exact-match: {observed_pre_user_msgs[0]!r}")
         assert parsed is not None
         self.assertEqual(parsed.kind, "stale")
-        self.assertEqual(parsed.orch, "orch")
-        self.assertEqual(parsed.src, "base")
+        self.assertIsNone(parsed.orch)
+        self.assertIsNone(parsed.src)
 
         # Delivery target record logged & buffered with NO nonce, loc, or receipt leaked!
-        records = deliv_orch.drain_board_deliveries("board-lr")
+        records = delivery.drain_board_deliveries("board-lr")
         self.assertEqual(len(records), 1)
         rec = records[0]
         self.assertEqual(rec["kind"], "stale_card")
         self.assertEqual(rec["board"], "board-lr")
         self.assertEqual(rec["task"], "t_10000001")
         self.assertEqual(rec["run"], 1)
-        self.assertEqual(rec["target"], "orch")
-        self.assertEqual(rec["source"], "base")
+        self.assertEqual(rec["target"], "assignee")
+        self.assertNotIn('source', rec)
         self.assertEqual(rec["status"], "accepted")
         self.assertIn("episode_key", rec)
         for forbidden_key in ("nonce", "send_nonce", "loc", "receipt", "receipt_id"):
@@ -1022,21 +1077,17 @@ class HostLocalReceiptTests(unittest.TestCase):
         self.assertNotIn(parsed.loc, joined_logs)
         self.assertNotIn(card_rep["receipt_id"], joined_logs)
 
-        # Ledger stays enabled, board kanban.db digest unchanged, no workers, no original-session delivery.
+        # Neither the observer nor the claimant mutates the Kanban database.
         eng_orch.shutdown()
         ledger_conn = sqlite3.connect(str(bdir / "hermes-kanban-manual" / "ledger.db"))
         self.addCleanup(ledger_conn.close)
-        diag = el.read_diagnostics(ledger_conn, shard_id="kmw:board-lr")
+        diag = el.read_diagnostics(ledger_conn, shard_id="kmw:board-lr:assignee")
         self.assertFalse(diag.disabled)
         self.assertEqual(_file_sha256(board_db_path), digest_before)
-        # Dispatched only to orch's configured origin chat (never an original card session).
         self.assertEqual(len(gw.dispatched_events), 1)
-        self.assertEqual(gw.dispatched_events[0][0], "orch")
+        self.assertEqual(gw.dispatched_events[0][0], "assignee")
 
-    # ── Stale payload records orchestrator and source (base & override) ─────
-
-    def test_stale_payload_records_orchestrator_and_source(self) -> None:
-        """Stale payload carries orch= and src= (base and override) from revalidation and exact-matches guard."""
+    def test_override_does_not_route_stale_to_fixed_origin(self) -> None:
         ho = _import_mod("handoff")
         hd_mod = _import_mod("host_delivery")
 
@@ -1047,14 +1098,7 @@ class HostLocalReceiptTests(unittest.TestCase):
             overrides={"board-ov": "orch"},
         )
         self._create_board("board-ov")
-        self._insert_running_card(
-            "board-ov",
-            task_id="t_0000aa01",
-            assignee="assignee",
-            tenant="t-ov",
-            run_id=1,
-            started_at=BASE_TS,
-        )
+        self._claim('board-ov', 't_0000aa01', 't-ov')
 
         stub = _LoopbackOpenAIStub()
         self.addCleanup(stub.close)
@@ -1076,10 +1120,10 @@ class HostLocalReceiptTests(unittest.TestCase):
         parsed = hd_mod.parse_check_payload(injected_line)
         self.assertIsNotNone(parsed)
         assert parsed is not None
-        self.assertEqual(parsed.orch, "orch")
-        self.assertEqual(parsed.src, "override")
+        self.assertIsNone(parsed.orch)
+        self.assertIsNone(parsed.src)
         recs = deliv_orch.drain_board_deliveries("board-ov")
-        self.assertEqual(recs[0]["source"], "override")
+        self.assertNotIn('source', recs[0])
         self.assertEqual(recs[0]["target"], "orch")
 
     # ── Every delivery pre-check + served_profiles=[] -> zero inject calls ─
@@ -1189,7 +1233,7 @@ class HostLocalReceiptTests(unittest.TestCase):
             orchestrator_resolver=hp.build_root_orchestrator_resolver(),
         )
         with self._enter_profile("orch"):
-            out = d_unconf.deliver(_make_req())
+            out = d_unconf.deliver(_make_req('h1_reminder', 'orch'))
         self.assertEqual((out.status, out.proven_non_send, out.reason), ("route_unavailable", True, "self_delivery_unconfigured"))
 
         # 6. self_delivery_origin_invalid.
@@ -1199,7 +1243,7 @@ class HostLocalReceiptTests(unittest.TestCase):
             orchestrator_resolver=hp.build_root_orchestrator_resolver(),
         )
         with self._enter_profile("orch"):
-            out = d_inv.deliver(_make_req())
+            out = d_inv.deliver(_make_req('h1_reminder', 'orch'))
         self.assertEqual((out.status, out.proven_non_send, out.reason), ("route_unavailable", True, "self_delivery_origin_invalid"))
 
         # 7. self_delivery_origin_foreign.
@@ -1209,7 +1253,7 @@ class HostLocalReceiptTests(unittest.TestCase):
             orchestrator_resolver=hp.build_root_orchestrator_resolver(),
         )
         with self._enter_profile("orch"):
-            out = d_for.deliver(_make_req())
+            out = d_for.deliver(_make_req('h1_reminder', 'orch'))
         self.assertEqual((out.status, out.proven_non_send, out.reason), ("route_unavailable", True, "self_delivery_origin_foreign"))
 
         # 8. gateway_injection_not_consented (allow_gateway_injection: false in owner's config.yaml).
@@ -1266,12 +1310,13 @@ class HostLocalReceiptTests(unittest.TestCase):
             calls.append(request["content"])
             if "kind=stale " in request["content"]:
                 tokens = session_context.set_session_vars(
-                    platform="slack", chat_id="C-SYN-ORCH", session_id="sess-diag", profile="orch",
+                    platform='slack', chat_id='D00000002', session_id=entry.session_id, profile='assignee',
+                    session_key=entry.session_key,
                 )
                 try:
-                    pre = delivery.on_pre_llm_call(session_id="sess-diag", turn_id="turn-diag",
+                    pre = delivery.on_pre_llm_call(session_id=entry.session_id, turn_id="turn-diag",
                                                    platform="slack", user_message=request["content"])
-                    armed.append(pre["context"].split("Reply with this exact line: ")[-1])
+                    armed.append(pre['context'])
                 finally:
                     session_context.clear_session_vars(tokens)
             if not monitor:
@@ -1287,8 +1332,7 @@ class HostLocalReceiptTests(unittest.TestCase):
         with activity() as bs:
             store = bs.activity_store
             for i, tid in enumerate((task, "t_1234abce", "t_1234abcf"), 1):
-                self._insert_running_card(board, task_id=tid, assignee="assignee", tenant=tenant,
-                                          run_id=i, started_at=BASE_TS)
+                entry = self._claim(board, tid, tenant, i, 'assignee')
                 store.sync_task_state(board, tenant, tid, i, "assignee", "running", "manual:assignee", None)
             store.set_task_hold(board_id=board, tenant_id=tenant, task_id="t_1234abce", hold_reason="approval")
             svc = ho.OfflineHandoffService(store, clock)
@@ -1312,9 +1356,8 @@ class HostLocalReceiptTests(unittest.TestCase):
                     reg = hd.wire_host_driver(ctx)
                     self.assertTrue(reg.registered, reg.reason)
                     self.addCleanup(reg.unload)
-                    self.assertIsNone(reg.delivery)
-                    for platform in ("slack", "a2a"):
-                        self.assertEqual(len(mgr.get_platform_handler_factories(platform)), 1)
+                    self.assertIsNotNone(reg.delivery)
+                    self.assertEqual(len(mgr.get_platform_handler_factories('slack')), 1)
                     if profile == "orch":
                         for delta, stale in ((0, 0), (299, 0), (1, 1), (300, 1)):
                             clock.advance(delta)
@@ -1348,15 +1391,15 @@ class HostLocalReceiptTests(unittest.TestCase):
                 for tid, run in (("t_1234abce", 2), ("t_1234abcf", 3)):
                     actor = ho.PrincipalContext("assignee", ho.Scope(board, tenant, tid, run))
                     self.assertTrue(svc.record_progress(actor, evidence=f"step-{clock.now()}").advanced)
-            for profile in ("orch", "recipient"):
+            for profile in ('orch', 'assignee', 'recipient'):
                 _, _, _, delivery, engine = self._build_instance(profile, clock=clock.now)
                 with self._enter_profile(profile):
                     result = engine.run_boards()["boards"][board]
-                    if profile == "orch" and not delta:
+                    if profile == 'assignee' and not delta:
                         self.assertEqual(len(armed), 1)
-                        self.assertTrue(armed[0].startswith("KMW-RECEIPT/2 "))
-                        delivery.on_post_llm_call(session_id="sess-diag", turn_id="turn-diag",
-                                                  assistant_response=armed[0])
+                        self.assertIn(task, armed[0])
+                        delivery.on_post_llm_call(session_id=entry.session_id, turn_id='turn-diag',
+                                                  assistant_response='ordinary')
                         self.assertEqual(delivery.drain_board_deliveries(board)[0]["status"], "unknown")
                 engine.shutdown()
                 self.assertTrue(result["ok"], result)
@@ -1379,18 +1422,11 @@ class HostLocalReceiptTests(unittest.TestCase):
 
         served = self._setup_standard_profiles(board="board-f", tenant="t-f", base_orch="orch")
         bdir = self._create_board("board-f")
-        self._insert_running_card(
-            "board-f",
-            task_id="t_22222222",
-            assignee="assignee",
-            tenant="t-f",
-            run_id=1,
-            started_at=BASE_TS,
-        )
+        self._claim('board-f', 't_22222222', 't-f')
 
         stub = _LoopbackOpenAIStub()
         self.addCleanup(stub.close)
-        # Start with NO connected slack adapter for orch -> real _plugin_origin_source returns None -> inject_message returns False!
+        # A keyed submission can be dropped asynchronously without an adapter.
         gw = _RealHostGatewayHarness(
             hermes_home=self._hermes_home,
             served_profiles=served,
@@ -1401,7 +1437,7 @@ class HostLocalReceiptTests(unittest.TestCase):
         gw.publish()
 
         clock = ho.SyntheticClock(BASE_TS + 1200)
-        _, _, _, _, eng_orch = self._build_instance("orch", clock=clock.now)
+        _, _, _, _, eng_orch = self._build_instance('orch', clock=clock.now, wait_timeout_seconds=1)
 
         with self._enter_profile("orch"):
             r1 = eng_orch.run_boards()
@@ -1434,14 +1470,7 @@ class HostLocalReceiptTests(unittest.TestCase):
 
         served = self._setup_standard_profiles(board="board-boot", tenant="t-boot", base_orch="orch")
         bdir = self._create_board("board-boot")
-        self._insert_running_card(
-            "board-boot",
-            task_id="t_33333333",
-            assignee="assignee",
-            tenant="t-boot",
-            run_id=1,
-            started_at=BASE_TS,
-        )
+        self._claim('board-boot', 't_33333333', 't-boot')
 
         stub = _LoopbackOpenAIStub()
         self.addCleanup(stub.close)
@@ -1473,6 +1502,7 @@ class HostLocalReceiptTests(unittest.TestCase):
         c2 = r2["boards"]["board-boot"]["scan"]["cards"][0]
         self.assertEqual(c2["delivery_status"], "accepted")
         self.assertTrue(c2["live_receipt"])
+        gw.wait_idle()
         self.assertEqual(len(stub.requests_for_profile("orch")), 1)
 
     # ── Exception escaping inject_message -> unknown, no replay ─────────────
@@ -1484,14 +1514,7 @@ class HostLocalReceiptTests(unittest.TestCase):
 
         served = self._setup_standard_profiles(board="board-exc", tenant="t-exc", base_orch="orch")
         bdir = self._create_board("board-exc")
-        self._insert_running_card(
-            "board-exc",
-            task_id="t_34343434",
-            assignee="assignee",
-            tenant="t-exc",
-            run_id=1,
-            started_at=BASE_TS,
-        )
+        self._claim('board-exc', 't_34343434', 't-exc')
 
         stub = _LoopbackOpenAIStub()
         self.addCleanup(stub.close)
@@ -1521,10 +1544,7 @@ class HostLocalReceiptTests(unittest.TestCase):
         self.addCleanup(conn.close)
         self.assertFalse(el.read_diagnostics(conn, shard_id="kmw:board-exc").disabled)
 
-    # ── Self receipt requires exact reply line (all 6 failure variants) ─────
-
-    def test_self_receipt_requires_reply_line(self) -> None:
-        """Provider failure, interrupted turn, missing/duplicated/altered receipt line, and dropped-after-True all -> unknown, no replay, ledger never disabled."""
+    def test_stale_receipt_precedes_provider_but_requires_dispatch(self) -> None:
         ho = _import_mod("handoff")
         el = _import_mod("episode_ledger")
 
@@ -1545,9 +1565,7 @@ class HostLocalReceiptTests(unittest.TestCase):
                 tid = f"t_4444000{idx}"
                 served = self._setup_standard_profiles(board=slug, tenant=tenant, base_orch="orch")
                 bdir = self._create_board(slug)
-                self._insert_running_card(
-                    slug, task_id=tid, assignee="assignee", tenant=tenant, run_id=1, started_at=BASE_TS
-                )
+                self._claim(slug, tid, tenant)
 
                 stub = _LoopbackOpenAIStub()
                 stub.mode = stub_mode
@@ -1564,12 +1582,14 @@ class HostLocalReceiptTests(unittest.TestCase):
                     with self._enter_profile("orch"):
                         r1 = eng_orch.run_boards()
                     c1 = r1["boards"][slug]["scan"]["cards"][0]
-                    self.assertEqual(c1["delivery_status"], "unknown", f"{label}: {c1}")
-                    self.assertEqual(c1["committed_ledger_state"], "unknown", f"{label}: {c1}")
-                    self.assertFalse(c1["live_receipt"], label)
+                    expected = 'unknown' if drop_after_true else 'accepted'
+                    self.assertEqual(c1['delivery_status'], expected, label)
+                    self.assertEqual(c1['committed_ledger_state'], expected, label)
+                    self.assertEqual(c1['live_receipt'], not drop_after_true, label)
                     # Wait for the first turn's background thread to settle before snapshotting
                     # stub.requests so first-turn teardown never races the no-replay check.
                     gw.wait_idle(timeout=30.0)
+                    self.assertEqual(bool(stub.requests), not drop_after_true, label)
                     if interrupt_turn:
                         self.assertTrue(
                             gw.turn_results and gw.turn_results[-1].get("interrupted") is True,
@@ -1597,8 +1617,7 @@ class HostLocalReceiptTests(unittest.TestCase):
 
     # ── Orchestrator changed at revalidation -> proven non-send ─────────────
 
-    def test_orchestrator_changed_at_revalidation_is_proven_non_send(self) -> None:
-        """Orchestrator changes between reservation and deliver -> route_unavailable, proven_non_send=True, reason=orchestrator_changed with resolver reason detail, zero inject calls, bounded transient record."""
+    def test_observer_change_cannot_authorize_foreign_delivery(self) -> None:
         ho = _import_mod("handoff")
         hp = _import_mod("host_policy")
         hs = _import_mod("host_store")
@@ -1608,14 +1627,8 @@ class HostLocalReceiptTests(unittest.TestCase):
 
         served = self._setup_standard_profiles(board="board-reval", tenant="t-reval", base_orch="orch")
         self._create_board("board-reval")
-        self._insert_running_card(
-            "board-reval",
-            task_id="t_55555555",
-            assignee="assignee",
-            tenant="t-reval",
-            run_id=1,
-            started_at=BASE_TS,
-        )
+        self._claim('board-reval', 't_55555555', 't-reval', assignee='assignee')
+        self._claim('board-reval', 't_55555556', 't-reval', 2, started_at=BASE_TS + 1000)
 
         stub = _LoopbackOpenAIStub()
         self.addCleanup(stub.close)
@@ -1681,33 +1694,34 @@ class HostLocalReceiptTests(unittest.TestCase):
             recs = deliv_orch.drain_board_deliveries("board-reval")
             self.assertEqual(len(recs), 1)
             self.assertEqual(recs[0]["status"], "route_unavailable")
-            self.assertEqual(recs[0]["reason"], "orchestrator_changed")
+            self.assertTrue(flipped['done'])
+            self.assertEqual(recs[0]['reason'], 'target_not_owner')
 
-            # Also verify refused resolver (base unset) produces orchestrator_changed with resolver reason detail!
+            # A missing mapping must also refuse an otherwise valid local claim.
             self._write_profile_config(
                 "default",
                 orchestrator_profile="",
                 policy_boards=[{"board": "board-reval", "tenant": "t-reval", "activity_tools": True}],
                 self_delivery_origin={"platform": "slack", "chat_id": "C-SYN-DEFAULT"},
             )
-            route = deliv_orch.resolve_route("assignee", "board-reval", "t-reval", "t_55555555", 1)
+            route = deliv_orch.resolve_route('orch', 'board-reval', 't-reval', 't_55555556', 2)
             req = wd.DeliveryRequest(
                 kind="stale_card",
                 board_identity="board-reval",
                 tenant="t-reval",
-                task_id="t_55555555",
-                run_id=1,
-                recipient_id="assignee",
+                task_id='t_55555556',
+                run_id=2,
+                recipient_id='orch',
                 route=route,
                 prompt="NEVER",
-                episode_key="board-reval:t-reval:t_55555555:1:0:1700700000",
+                episode_key=f'board-reval:t-reval:t_55555556:2:0:{BASE_TS + 1000}',
                 send_nonce="abcdef0123456789abcdef0123456789",
             )
             with self._enter_profile("orch"):
                 out_ref = deliv_orch.deliver(req)
-            self.assertEqual((out_ref.status, out_ref.proven_non_send, out_ref.reason), ("route_unavailable", True, "orchestrator_changed"))
+            self.assertEqual((out_ref.status, out_ref.proven_non_send, out_ref.reason), ('route_unavailable', True, 'claim_session_unavailable'))
             recs2 = deliv_orch.drain_board_deliveries("board-reval")
-            self.assertEqual(recs2[0]["detail"], "orchestrator_base_unset")
+            self.assertEqual(recs2[0]['reason'], 'claim_session_unavailable')
             self.assertEqual(gw.dispatched_events, [])
 
     # ── H1 reminder delivered by recipient's own instance ───────────────────
@@ -1917,14 +1931,7 @@ class HostLocalReceiptTests(unittest.TestCase):
 
         served = self._setup_standard_profiles(board="board-iso", tenant="t-iso", base_orch="orch")
         bdir = self._create_board("board-iso")
-        self._insert_running_card(
-            "board-iso",
-            task_id="t_88888888",
-            assignee="assignee",
-            tenant="t-iso",
-            run_id=1,
-            started_at=BASE_TS,
-        )
+        self._claim('board-iso', 't_88888888', 't-iso')
 
         clock = ho.SyntheticClock(BASE_TS + 1200)
         ctx_orch, _, scope_orch, deliv_orch, _ = self._build_instance("orch", clock=clock.now, wait_timeout_seconds=1.0)
@@ -1938,13 +1945,13 @@ class HostLocalReceiptTests(unittest.TestCase):
             task_id="t_88888888",
             run_id=1,
             run_started_at=BASE_TS,
-            owner="assignee",
+            owner="orch",
             last_novel_progress_comment_id=0,
         ).key
         nonce = "aaaa1111bbbb2222cccc3333dddd4444"
         loc = hd_mod.compute_loc(canonical=ep_key, target="orch", nonce=nonce)
         rcpt = hd_mod.compute_receipt(canonical=ep_key, target="orch", nonce=nonce)
-        payload = hd_mod.format_check_payload(kind="stale", nonce=nonce, loc=loc, orch="orch", src="base")
+        payload = hd_mod.format_check_payload(kind='stale', nonce=nonce, loc=loc)
 
         other_pre_results: list = []
 
@@ -1988,8 +1995,8 @@ class HostLocalReceiptTests(unittest.TestCase):
             tenant="t-iso",
             task_id="t_88888888",
             run_id=1,
-            recipient_id="assignee",
-            route=deliv_orch.resolve_route("assignee", "board-iso", "t-iso", "t_88888888", 1),
+            recipient_id='orch',
+            route=deliv_orch.resolve_route('orch', 'board-iso', 't-iso', 't_88888888', 1),
             prompt="NEVER",
             episode_key=ep_key,
             send_nonce=nonce,
@@ -2024,8 +2031,8 @@ class HostLocalReceiptTests(unittest.TestCase):
             tenant="t-iso",
             task_id="t_88888888",
             run_id=1,
-            recipient_id="assignee",
-            route=deliv_orch.resolve_route("assignee", "board-iso", "t-iso", "t_88888888", 1),
+            recipient_id='orch',
+            route=deliv_orch.resolve_route('orch', 'board-iso', 't-iso', 't_88888888', 1),
             prompt="NEVER",
             episode_key=ep_key,
             send_nonce=nonce_reuse,
@@ -2060,9 +2067,7 @@ class HostLocalReceiptTests(unittest.TestCase):
             "board-hb", task_id="t_99000001", assignee="assignee", tenant="t-hb", run_id=1, started_at=BASE_TS
         )
         # Card 2: assignee == orch -> slot minted!
-        self._insert_running_card(
-            "board-hb", task_id="t_99000002", assignee="orch", tenant="t-hb", run_id=2, started_at=BASE_TS
-        )
+        entry = self._claim('board-hb', 't_99000002', 't-hb', 2)
 
         stub = _LoopbackOpenAIStub()
         self.addCleanup(stub.close)
@@ -2077,10 +2082,10 @@ class HostLocalReceiptTests(unittest.TestCase):
             res = eng_orch.run_boards()
         self.assertTrue(res["boards"]["board-hb"]["ok"], res)
         cards = {c["task_id"]: c for c in res["boards"]["board-hb"]["scan"]["cards"]}
-        self.assertEqual(cards["t_99000001"]["delivery_status"], "accepted")
+        self.assertNotIn('t_99000001', cards)
         self.assertEqual(cards["t_99000002"]["delivery_status"], "accepted")
 
-        orch_sess_id = "sess-orch-slack-C-SYN-ORCH"
+        orch_sess_id = entry.session_id
         board_svc = eng_orch._held_boards["board-hb"].board_service
 
         # (a) Card 1 (assignee != orch): NO slot minted in orch's session.
@@ -2142,14 +2147,13 @@ class HostLocalReceiptTests(unittest.TestCase):
             finally:
                 session_context.clear_session_vars(toks)
 
-        # (c) TTL 900 s expiry: mint a fresh stale check for a new card, advance > 900s -> expired -> None.
-        self._insert_running_card(
-            "board-hb", task_id="t_99000003", assignee="orch", tenant="t-hb", run_id=3, started_at=BASE_TS
-        )
+        # A shorter claim lifetime takes precedence over the slot TTL.
+        self._claim('board-hb', 't_99000003', 't-hb', 3)
         clock.advance(10)
         with self._enter_profile("orch"):
             eng_orch.run_boards()
-        clock.advance(901)  # past 900 s TTL
+        self.assertIn(('orch', orch_sess_id, 'board-hb', 't-hb', 't_99000003', 3), deliv_orch._inspection_slots)
+        clock.advance(290)  # exactly at claim expiry, before the normal slot TTL
         with self._enter_profile("orch"):
             toks = session_context.set_session_vars(session_id=orch_sess_id, profile="orch")
             try:
@@ -2293,9 +2297,7 @@ class HostLocalReceiptTests(unittest.TestCase):
             _clear_host_caches()
             served = self._setup_standard_profiles(board="board-stop-st", tenant="t-stop-st", base_orch="orch")
             self._create_board("board-stop-st")
-            self._insert_running_card(
-                "board-stop-st", task_id="t_cc001122", assignee="assignee", tenant="t-stop-st", run_id=1, started_at=BASE_TS
-            )
+            self._claim('board-stop-st', 't_cc001122', 't-stop-st')
             stub = _LoopbackOpenAIStub()
             gw = _RealHostGatewayHarness(hermes_home=self._hermes_home, served_profiles=served, stub=stub)
             gw.publish()
@@ -2329,6 +2331,7 @@ class HostLocalReceiptTests(unittest.TestCase):
                 cb = rb["boards"]["board-stop-st"]["scan"]["cards"][0]
                 self.assertEqual(cb["delivery_status"], "accepted")
                 self.assertTrue(cb["live_receipt"])
+                gw.wait_idle()
                 self.assertEqual(len(stub.requests_for_profile("orch")), 1)
             finally:
                 gw.close()
@@ -2429,10 +2432,8 @@ class HostLocalReceiptTests(unittest.TestCase):
         self._create_board("board-hb-a")
         self._create_board("board-hb-b")
         # Board A card 1: assignee == orch -> slot minted by real accepted receipt.
-        self._insert_running_card(
-            "board-hb-a", task_id="t_6b100001", assignee="orch", tenant="t-hb-a", run_id=1, started_at=BASE_TS
-        )
-        # Board A card 2: assignee != orch -> accepted receipt, NO slot minted.
+        entry = self._claim('board-hb-a', 't_6b100001', 't-hb-a')
+        # Board A card 2: foreign claim, no delivery or slot for the observer.
         self._insert_running_card(
             "board-hb-a", task_id="t_6b100002", assignee="assignee", tenant="t-hb-a", run_id=2, started_at=BASE_TS
         )
@@ -2489,18 +2490,19 @@ class HostLocalReceiptTests(unittest.TestCase):
         reg.driver._engine._clock = clock.now
         reg.delivery._clock = clock.now
 
-        # Mint heartbeat slot through the REAL accepted-receipt path (inject -> real AIAgent -> post_llm_call).
+        reg.driver._adapters['slack'] = types.SimpleNamespace(is_connected=True)
+        # The verified pre-LLM hook mints the slot, independently of the reply.
         with self._enter_profile("orch"):
             tick_res = reg.driver._engine.run_boards()
         self.assertTrue(tick_res["boards"]["board-hb-a"]["ok"], tick_res)
         cards_a = {c["task_id"]: c for c in tick_res["boards"]["board-hb-a"]["scan"]["cards"]}
         self.assertEqual(cards_a["t_6b100001"]["delivery_status"], "accepted")
         self.assertTrue(cards_a["t_6b100001"]["live_receipt"])
-        self.assertEqual(cards_a["t_6b100002"]["delivery_status"], "accepted")
-        self.assertTrue(cards_a["t_6b100002"]["live_receipt"])
-        self.assertEqual(len(stub.requests_for_profile("orch")), 2)
+        self.assertNotIn('t_6b100002', cards_a)
+        gw.wait_idle()
+        self.assertEqual(len(stub.requests_for_profile('orch')), 1)
 
-        orch_sess_id = "sess-orch-slack-C-SYN-ORCH"
+        orch_sess_id = entry.session_id
         hb_handler = reg_tools["kanban_manual_heartbeat"]
         hoff_handler = reg_tools["kanban_handoff"]
 
@@ -2611,9 +2613,7 @@ class HostLocalReceiptTests(unittest.TestCase):
         self.assertFalse(svc_a.get_handoff(read_ctx, hid).acked)
 
         # (6) Past 900 s TTL (injected clock): mint fresh slot for t_6b100003, advance +901 s -> refused!
-        self._insert_running_card(
-            "board-hb-a", task_id="t_6b100003", assignee="orch", tenant="t-hb-a", run_id=3, started_at=BASE_TS
-        )
+        self._claim('board-hb-a', 't_6b100003', 't-hb-a', 3)
         clock.advance(10)
         with self._enter_profile("orch"):
             tick_ttl = reg.driver._engine.run_boards()
@@ -2829,20 +2829,21 @@ class HostLocalReceiptTests(unittest.TestCase):
         self.assertNotIn("board-unheld-bf", reg.driver._engine._held_boards)
         self.assertEqual(reg.delivery.drain_board_deliveries("board-held-bf"), [])
 
-        route = wd.VerifiedAssigneeRoute(assignee_id="assignee", route_id="self", channel="inject")
+        route = wd.VerifiedAssigneeRoute(assignee_id='orch', route_id='self', channel='inject')
 
         # Phase A: under genuine hold, cap+k distinct diagnostics drain intact & ordered once with no warning, then empty.
         expected_phase_a = [f"t_a0{idx:06x}" for idx in range(total_held)]
         with self._capture_logger_warnings(hd_mod.__name__) as phase_a_warns:
             with self._enter_profile("orch"):
                 for idx, tid in enumerate(expected_phase_a):
+                    self._claim('board-held-bf', tid, 't-held-bf', idx + 1)
                     req = wd.DeliveryRequest(
                         kind="stale_card",
                         board_identity="board-held-bf",
                         tenant="t-held-bf",
                         task_id=tid,
                         run_id=idx + 1,
-                        recipient_id="assignee",
+                        recipient_id='orch',
                         route=route,
                         prompt="unused",
                         send_nonce=f"a0{idx:030x}",
@@ -2877,17 +2878,19 @@ class HostLocalReceiptTests(unittest.TestCase):
         with self._capture_logger_warnings(hd_mod.__name__) as mixed_warns:
             with self._enter_profile("orch"):
                 for idx, tid in enumerate(expected_held_b):
+                    run = total_held + idx + 1
+                    self._claim('board-held-bf', tid, 't-held-bf', run)
                     req = wd.DeliveryRequest(
                         kind="stale_card",
                         board_identity="board-held-bf",
                         tenant="t-held-bf",
                         task_id=tid,
-                        run_id=idx + 1,
-                        recipient_id="assignee",
+                        run_id=run,
+                        recipient_id='orch',
                         route=route,
                         prompt="unused",
                         send_nonce=f"a1{idx:030x}",
-                        episode_key=f"board-held-bf:t-held-bf:{tid}:{idx + 1}:0:{BASE_TS}",
+                        episode_key=f"board-held-bf:t-held-bf:{tid}:{run}:0:{BASE_TS}",
                     )
                     out = reg.delivery.deliver(req)
                     self.assertEqual(out.status, "unknown")
@@ -2906,7 +2909,7 @@ class HostLocalReceiptTests(unittest.TestCase):
                     )
                     out = reg.delivery.deliver(req)
                     self.assertEqual(out.status, "route_unavailable")
-                    self.assertEqual(out.reason, "orchestrator_changed")
+                    self.assertEqual(out.reason, 'target_not_owner')
 
         held_drained = reg.delivery.drain_board_deliveries("board-held-bf")
         self.assertEqual(len(held_drained), total_held)
@@ -3165,14 +3168,7 @@ class HostLocalReceiptTests(unittest.TestCase):
 
         self._setup_standard_profiles(board=board, tenant=tenant, base_orch="orch")
         bdir = self._create_board(board)
-        self._insert_running_card(
-            board,
-            task_id=final_task_id,
-            assignee="assignee",
-            tenant=tenant,
-            run_id=1,
-            started_at=BASE_TS,
-        )
+        self._claim(board, final_task_id, tenant)
 
         route = wd.VerifiedAssigneeRoute(assignee_id="assignee", route_id="self", channel="inject")
         inject_calls: list[dict] = []
@@ -3226,6 +3222,7 @@ class HostLocalReceiptTests(unittest.TestCase):
         reg.delivery._clock = clock.now
 
         fake_adapter = types.SimpleNamespace(is_connected=True)
+        reg.driver._adapters['slack'] = fake_adapter
 
         async def _scenario() -> None:
             with self._enter_profile("orch"):
@@ -3322,7 +3319,7 @@ class HostLocalReceiptTests(unittest.TestCase):
         self.assertEqual(final_rec["task"], final_task_id)
         self.assertEqual(final_rec["run"], 1)
         self.assertEqual(final_rec["target"], "orch")
-        self.assertEqual(final_rec["source"], "base")
+        self.assertNotIn('source', final_rec)
         self.assertEqual(final_rec["status"], "unknown")
         self.assertEqual(final_rec["reason"], "inject_returned_false")
         for secret_key in ("nonce", "send_nonce", "loc", "receipt", "receipt_id"):
@@ -3559,9 +3556,19 @@ class HostLocalReceiptTests(unittest.TestCase):
 
         clock.advance(250)  # BASE_TS + 1050 (950s >= 900s since creation at BASE_TS + 100)
 
-        # First eligible recipient due scan at >= 900s.
-        with self._enter_profile("recipient"):
-            r_recip = reg_recip.driver._engine.run_boards()
+        # Failure to open the claimant ledger must not starve unrelated H1 delivery.
+        self._claim(board, 't_57000002', tenant, 2, 'recipient')
+        engine = reg_recip.driver._engine
+        open_store = engine._open_board_store
+
+        def fail_ledger(slug, **kw):
+            if kw['open_ledger']:
+                raise OSError('owner ledger unavailable')
+            return open_store(slug, **kw)
+
+        with self._enter_profile('recipient'), patch.object(engine, '_open_board_store', side_effect=fail_ledger):
+            r_recip = engine.run_boards()
+        self.assertEqual(r_recip['boards'][board]['owner_scan']['code'], 'owner_scan_failed')
 
         # Read committed attempts AFTER recipient due scan.
         with hs.open_board_store(board, open_ledger=False, open_activity=True, open_receiver=False) as bs:

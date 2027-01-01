@@ -51,9 +51,9 @@ recalculate readiness for pending, blocked or timed cards.
 
 The watchdog checks running cards on connection and every **10 minutes**
 while connected. After **15 minutes** without new progress, a card that
-isn't on hold is stale. With delivery configured, the next eligible scan
-can request a check by the board's orchestrator. The watchdog never changes
-card state, resumes work or repeats unanswered questions.
+isn't on hold is stale. The next eligible scan requests a check in the
+Gateway session that started or resumed the current manual run. The watchdog
+never changes card state, resumes work or repeats unanswered questions.
 
 **Report progress.** The current owner can call `kanban_progress` with
 `run_id` and `evidence`, or post a comment like this for run `42`:
@@ -89,25 +89,30 @@ boards:
     activity_tools: true
 ```
 
-Match the tenant to the cards. Without `self_delivery`, the policy above
-enables tools only unless the profile also has explicit approval through
-`allow_gateway_injection: true`. With that approval, a Slack or A2A connection
-starts **diagnostics only**. The orchestrator logs the stale count and writes
-`scan_code: self_delivery_unconfigured` to the board's private
-`hermes-kanban-manual/scan-status.json`. These scans neither wake an agent nor
-consume stale or handoff attempts. The count is not a delivery backlog.
+Match the tenant to the cards and grant `allow_gateway_injection: true` to
+each participating profile. Reload after policy changes. `kanban_start` and
+`kanban_resume` record the claimant's Gateway session key, ID and platform in the run metadata,
+not the creator's session field. Stale checks never fall back to an observer,
+creator or configured DM. Unbound runs cannot receive them. An expired claim
+still matching the current manual run permits read-only inspection only.
+The watchdog does not renew the lease or issue a heartbeat slot on expiry.
 
-For delivery, give each receiving profile that approval and a verified
-`self_delivery.origin` pointing to its own dedicated DM with a prior human
-message. Reload the plugin after changing policy. A connection, an attached
-CLI or an A2A credential does not identify the run's original conversation.
-There is no automatic fallback to another session. Test routing and
-acknowledgement on a test board before enabling live reminders.
+Only independent handoff reminders need a verified `self_delivery.origin`
+pointing to the recipient's dedicated DM with a prior human message. The
+orchestrator's `self_delivery_unconfigured` status is not a claimant receipt.
+Test on a test board first: Gateway resolves a session key at dispatch, so a
+queued check can reach a replacement session after `/new` as an opaque message.
+The plugin withholds the card context when the session ID has changed. Ordinary
+progress and replies remain visible in the original conversation. All transports
+use the same existing-session injection path. Offline end-to-end coverage is for
+Slack, not every transport. On request/reply transports an overlapping RPC can
+receive the watchdog turn's reply instead of its own.
 
 An unpublished Gateway injector can defer a check before submission. Once
 called, a false return or exception leaves delivery unknown; the watchdog
 does not retry that uncertain attempt. A true return still needs an exact
-receipt. Before upgrading, inspect existing `gateway_injection_unavailable`
+receipt. For stale checks this confirms validation in the owner's turn hook,
+not subsequent agent action. Before upgrading, inspect existing `gateway_injection_unavailable`
 retries: older versions could record an uncertain call as a non-send. The
 plugin does not migrate or reset those records.
 

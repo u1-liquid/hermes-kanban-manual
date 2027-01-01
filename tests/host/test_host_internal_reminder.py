@@ -97,11 +97,9 @@ class InternalReminderTests(unittest.TestCase):
         asyncio.run(self.connect(self.load()))
         self.assertEqual(self.attempts, [])
 
-    def test_private_origin_reaches_injector(self):
+    def test_observer_private_origin_never_receives_worker_check(self):
         asyncio.run(self.connect(self.load(PRIVATE)))
-        self.assertEqual(len(self.attempts), 1)
-        self.assertEqual(self.attempts[0]["origin"], PRIVATE)
-        self.assertTrue(self.attempts[0]["content"].startswith("KMW-CHECK/2 kind=stale "))
+        self.assertEqual(self.attempts, [])
 
     def test_malformed_origin_refused(self):
         self.assertEqual(self.load(dict(PRIVATE, chat_id="")), [])

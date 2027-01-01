@@ -768,7 +768,19 @@ class HostDelivery:
             policy = self._load_policy().policy
             if not policy or card_predicate.ApprovedBoardScope(request.board_identity, request.tenant) not in policy.approved_scopes():
                 return _refuse('unapproved_board_or_tenant', target=owner)
-            session = self._claim_session(request.board_identity, request.tenant, request.task_id, request.run_id, owner)
+            try:
+                session = self._claim_session(request.board_identity, request.tenant, request.task_id, request.run_id, owner)
+            except (sqlite3.OperationalError, host_board.HostBoardError) as exc:
+                error = exc
+                if isinstance(exc, host_board.HostBoardError):
+                    if exc.code != 'snapshot_unavailable':
+                        raise
+                    error = exc.__cause__
+                # Extended SQLite codes keep the primary result in the low byte.
+                if (not isinstance(error, sqlite3.OperationalError)
+                        or getattr(error, 'sqlite_errorcode', 0) & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
+                    raise
+                return _refuse('claim_session_busy', target=owner, transient=True)
             if session is None:
                 return _refuse('claim_session_unavailable', target=owner)
             target = owner
@@ -816,7 +828,7 @@ class HostDelivery:
             return _refuse("invalid_wire_payload", target=target, source=src, detail=str(exc))
 
         platform = session[2] if session is not None else sd_cfg.platform
-        if (self._adapters is not None and (session is None or platform in self._adapters)
+        if (self._adapters is not None
                 and not getattr(self._adapters.get(platform), 'is_connected', False)):
             return _refuse('gateway_injection_unavailable', target=target, source=src, transient=True)
         inject_fn = getattr(self._scope.ctx, "inject_message", None)
@@ -1186,16 +1198,15 @@ class HostDelivery:
             return None
         return matches[0]
 
-    def _mint_heartbeat_slot_if_assignee(
+    def _prepare_heartbeat_inspection(
         self,
         *,
         owner: str,
         board: str,
         snap: card_predicate.CardSnapshot,
         dec: card_predicate.CardDecision,
-        now_ts: float,
-    ) -> None:
-        """Mint heartbeat inspection slot ONLY when card assignee == owner."""
+    ) -> tuple[tuple[str, str, str, str, str, int], handoff.SyntheticInspection] | None:
+        """Read the assignee's inspection without granting a heartbeat slot."""
         if dec.episode is None or dec.episode.owner != owner:
             return
         tenant = snap.task.tenant
@@ -1242,11 +1253,7 @@ class HostDelivery:
             return
 
         slot_key = (owner, clean_sess_id, board, tenant, dec.episode.task_id, dec.episode.run_id)
-        with self._lock:
-            self._inspection_slots[slot_key] = _InspectionSlot(
-                inspection=inspection,
-                expires_at=min(snap.task.claim_expires_at, now_ts + HEARTBEAT_INSPECTION_TTL_SECONDS),
-            )
+        return slot_key, inspection
 
     def consume_heartbeat_inspection(
         self,
@@ -1443,13 +1450,6 @@ class HostDelivery:
                         run_id=m_dec.episode.run_id,
                         assignee=m_dec.episode.owner,
                     )
-                    if expiry <= now_ts:
-                        safe_prompt = (
-                            f'Manual Kanban watchdog check for board={pending.board} '
-                            f'task_id={pending.task_id} run_id={pending.run_id} assignee={owner}.\n'
-                            'Read-only: this claim expired. Inspect the card and current run only. '
-                            'Do not continue, renew, reclaim, reassign, dispatch or change anything.'
-                        )
                 else:
                     matched_h1 = self._verify_h1_match(
                         board=pending.board,
@@ -1488,36 +1488,56 @@ class HostDelivery:
                 logger.warning("local_guard refused: reason=%s", rec_reason)
                 return None
 
+            prepared = None
+            if matched_stale is not None:
+                now_ts = self._safe_now()
+                if now_ts is None:
+                    logger.warning("local_guard refused: reason=invalid_clock")
+                    return None
+                if expiry > now_ts:
+                    prepared = self._prepare_heartbeat_inspection(
+                        owner=owner, board=pending.board, snap=matched_stale[0], dec=matched_stale[1],
+                    )
+
             # Arm (session_id, turn_id) -> nonce atomically.
             with self._lock:
                 cur_pending = self._pending.get(parsed.nonce)
                 if cur_pending is not pending or cur_pending.armed:
                     logger.warning("local_guard refused: reason=arm_race_lost")
                     return None
+                if matched_stale is not None:
+                    # Even a failed inspection may have waited on SQLite past expiry.
+                    final_now = self._safe_now()
+                    if final_now is None:
+                        logger.warning("local_guard refused: reason=invalid_clock")
+                        return None
+                    if expiry <= max(now_ts, final_now):
+                        safe_prompt = (
+                            f'Manual Kanban watchdog check for board={pending.board} '
+                            f'task_id={pending.task_id} run_id={pending.run_id} assignee={owner}.\n'
+                            'Read-only: this claim expired. Inspect the card and current run only. '
+                            'Do not continue, renew, reclaim, reassign, dispatch or change anything.'
+                        )
+                    elif prepared is not None:
+                        slot_key, inspection = prepared
+                        self._inspection_slots[slot_key] = _InspectionSlot(
+                            inspection=inspection,
+                            expires_at=min(expiry, final_now + HEARTBEAT_INSPECTION_TTL_SECONDS),
+                        )
                 cur_pending.armed = True
                 cur_pending.armed_session_id = clean_sid
                 cur_pending.armed_turn_id = clean_tid
                 self._armed_turns[(clean_sid, clean_tid)] = parsed.nonce
 
-            # Mint heartbeat inspection slot ONLY for stale checks when card assignee == owner.
-            if parsed.kind == "stale" and matched_stale is not None:
-                if expiry > now_ts:
-                    self._mint_heartbeat_slot_if_assignee(
-                        owner=owner,
-                        board=pending.board,
-                        snap=matched_stale[0],
-                        dec=matched_stale[1],
-                        now_ts=now_ts,
-                    )
-                # The hook has inspected the current episode. This is a local
-                # delivery receipt, not evidence of subsequent model actions.
-                with self._lock:
+                if parsed.kind == "stale" and matched_stale is not None:
+                    # The hook has inspected the current episode. This is a local
+                    # delivery receipt, not evidence of subsequent model actions.
                     pending.outcome = watchdog.DeliveryOutcome(
                         status='accepted', receipt_id=pending.expected_receipt,
                         send_nonce=pending.nonce, live_receipt=True, reason='owner_turn',
                     )
                     pending.event.set()
-                return {'context': safe_prompt}
+                    return {'context': safe_prompt}
 
             receipt = compute_receipt(
                 canonical=pending.canonical,

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 from types import SimpleNamespace
 import unittest
@@ -220,7 +221,7 @@ class OwnerWakeTests(unittest.TestCase):
         self.scan()
         self.assertEqual(len(self.attempts), 1)
 
-    def check_connect(self, platform, h1, reconnect=False):
+    def check_connect(self, platform, h1, reconnect=False, missing=False):
         self.setup_claim(True, platform, h1)
         self.clock.return_value += 2 * self.driver.CADENCE_SECONDS
         snap, = self.driver.host_board.read_board_snapshots(BOARD)
@@ -236,8 +237,9 @@ class OwnerWakeTests(unittest.TestCase):
             if reconnect:
                 h1_factory, = [f for f, name in self.manager.get_platform_handler_factories(h1) if name == PLUGIN]
                 h1_factory(None, fixtures._FakeAdapter())
-            for _ in range(2):
-                factories[0](None, fixtures._FakeAdapter(connected=not reconnect))
+            if not missing:
+                for _ in range(2):
+                    factories[0](None, fixtures._FakeAdapter(connected=not reconnect))
             runners = [t for t in asyncio.all_tasks() if t.get_name() == 'kmw-runner']
             self.assertEqual(len(runners), 1)
             try:
@@ -246,6 +248,7 @@ class OwnerWakeTests(unittest.TestCase):
                 await started.wait()
                 await asyncio.to_thread(len, self.attempts)
                 if reconnect:
+                    self.assertEqual(platform not in self.reg.delivery._adapters, missing)
                     self.assertEqual(self.attempts, [])
                     factories[0](None, fixtures._FakeAdapter())
                     self.assertIs(self.reg.driver.task, runners[0])
@@ -277,6 +280,164 @@ class OwnerWakeTests(unittest.TestCase):
 
     def test_connect_target_reappears(self):
         self.check_connect('slack', 'syn', reconnect=True)
+
+    def test_connect_target_not_registered_yet(self):
+        self.check_connect('slack', 'syn', reconnect=True, missing=True)
+
+    def check_claim_read(self, fault):
+        self.setup_claim()
+        self.clock.return_value += 2 * self.driver.CADENCE_SECONDS
+        claim = self.reg.delivery._claim_session
+        connect = sqlite3.connect
+        hits = []
+
+        def busy():
+            hits.append(fault)
+            error = sqlite3.OperationalError('database is locked')
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
+
+        class BusyConnection(sqlite3.Connection):
+            def execute(self, sql, *args):
+                if sql.startswith('SELECT r.metadata'):
+                    busy()
+                return super().execute(sql, *args)
+
+        def open_db(*args, **kwargs):
+            if fault == 'connect':
+                busy()
+            return connect(*args, **kwargs, factory=BusyConnection)
+
+        def read(*args, **kwargs):
+            with patch.object(sqlite3, 'connect', open_db):
+                return claim(*args, **kwargs)
+
+        with patch.object(self.reg.delivery, '_claim_session', read):
+            first = self.scan()
+        self.assertEqual(hits, [fault])
+        self.assertEqual(self.attempts, [])
+        self.scan()
+        self.assertEqual(self.attempts, [])
+        self.clock.return_value += self.driver.CADENCE_SECONDS
+        self.scan()
+        self.scan()
+        self.assertEqual([a['session_key'] for a in self.attempts], [self.key], first)
+        self.assertEqual(self.inspections, [(self.raw, self.key, BOARD, self.task, self.run_id, 'running')])
+        delivery, = first['boards'][BOARD]['deliveries']
+        self.assertEqual(delivery['status'], 'transient_non_send')
+
+    def test_busy_claim_connect(self):
+        self.check_claim_read('connect')
+
+    def test_busy_claim_execute(self):
+        self.check_claim_read('execute')
+
+    def test_non_storage_claim_failure_does_not_retry(self):
+        self.setup_claim()
+        self.clock.return_value += 2 * self.driver.CADENCE_SECONDS
+        with patch.object(self.reg.delivery, '_claim_session', side_effect=RuntimeError()) as read:
+            self.scan()
+        read.assert_called_once()
+        self.clock.return_value += self.driver.CADENCE_SECONDS
+        self.scan()
+        self.assertEqual(self.attempts, [])
+
+    def check_receipt_clock(self, offset):
+        self.env._create_profile('default', orchestrator_profile=OWNER)
+        self.setup_claim(configured=True)
+        delivery = self.reg.delivery
+        insert = delivery._insert_receiver_nonce
+        writes = []
+
+        def write(**kwargs):
+            result = insert(**kwargs)
+            delivery._clock = lambda: None if offset is None else expiry + offset
+            writes.append(result[0])
+            return result
+
+        self.clock.return_value += self.driver.CADENCE_SECONDS
+        self.scan()
+        self.assertTrue(self.plugin.db.heartbeat_claim(self.conn, self.task, claimer='manual:' + OWNER))
+        self.clock.return_value += self.driver.CADENCE_SECONDS
+        expiry = self.plugin.db.get_run(self.conn, self.run_id).claim_expires
+        self.assertLess(self.clock.return_value, expiry)
+        with patch.object(delivery, '_insert_receiver_nonce', write):
+            self.scan()
+        self.assertEqual(self.errors, [])
+        self.assertEqual(writes, [True])
+        self.assertEqual([a['session_key'] for a in self.attempts], [self.key])
+        self.assertEqual(self.inspections, [] if offset is None else [
+            (self.raw, self.key, BOARD, self.task, self.run_id, 'running')])
+        prompt = self.turns[0][2]
+        slot = (OWNER, self.raw, BOARD, TENANT, self.task, self.run_id)
+        self.assertEqual(('Continue only' in prompt, 'Read-only' in prompt, slot in delivery._inspection_slots),
+                         (offset == -1, offset in (0, 1), offset == -1))
+
+    def test_receipt_before_expiry(self):
+        self.check_receipt_clock(-1)
+
+    def test_receipt_at_expiry(self):
+        self.check_receipt_clock(0)
+
+    def test_receipt_after_expiry(self):
+        self.check_receipt_clock(1)
+
+    def test_receipt_clock_failure(self):
+        self.check_receipt_clock(None)
+
+    def check_inspection_clock(self, offset, *, fail=False):
+        self.env._create_profile('default', orchestrator_profile=OWNER)
+        self.setup_claim(configured=True)
+        self.clock.return_value += self.driver.CADENCE_SECONDS
+        self.scan()
+        self.assertTrue(self.plugin.db.heartbeat_claim(self.conn, self.task, claimer='manual:' + OWNER))
+        self.clock.return_value += self.driver.CADENCE_SECONDS
+        expiry = self.plugin.db.get_run(self.conn, self.run_id).claim_expires
+        self.assertLess(self.clock.return_value, expiry)
+        delivery = self.reg.delivery
+        service = delivery._held_service_accessor(BOARD)
+        inspect = service.inspect_task_for_heartbeat
+        completed = []
+
+        def finish(ctx, *, summary):
+            result = inspect(ctx, summary=summary)
+            completed.append((result.scope.task_id, result.scope.manual_run_id))
+            delivery._clock = lambda: None if offset is None else expiry + offset
+            if fail:
+                raise sqlite3.OperationalError('inspection failed')
+            return result
+
+        with patch.object(service, 'inspect_task_for_heartbeat', finish):
+            self.scan()
+        self.assertEqual(completed, [(self.task, self.run_id)])
+        self.assertEqual(self.errors, [])
+        self.assertEqual([a['session_key'] for a in self.attempts], [self.key])
+        prompt = self.turns[0][2]
+        slot = (OWNER, self.raw, BOARD, TENANT, self.task, self.run_id)
+        if offset is None:
+            self.assertEqual((prompt, list(delivery._inspection_slots), self.inspections), ('', [], []))
+        else:
+            self.assertEqual(self.inspections, [(self.raw, self.key, BOARD, self.task, self.run_id, 'running')])
+            self.assertEqual(('Continue only' in prompt, 'Read-only' in prompt, list(delivery._inspection_slots)),
+                             (offset < 0, offset >= 0, [slot] if offset < 0 and not fail else []))
+
+    def test_inspection_before_expiry(self):
+        self.check_inspection_clock(-1)
+
+    def test_inspection_at_expiry(self):
+        self.check_inspection_clock(0)
+
+    def test_inspection_after_expiry(self):
+        self.check_inspection_clock(1)
+
+    def test_inspection_clock_failure(self):
+        self.check_inspection_clock(None)
+
+    def test_inspection_error_at_expiry(self):
+        self.check_inspection_clock(0, fail=True)
+
+    def test_inspection_error_before_expiry(self):
+        self.check_inspection_clock(-1, fail=True)
 
     def test_claimant_without_dm(self):
         self.setup_claim()

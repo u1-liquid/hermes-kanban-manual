@@ -1242,10 +1242,138 @@ class HostLocalReceiptTests(unittest.TestCase):
         # ZERO inject calls across every single pre-check refusal!
         self.assertEqual(inject_calls, [])
 
-    # ── inject_message False -> transient_non_send, ledger enabled, retry delivers ──
+    def test_monitor_then_configured_false(self):
+        self._check_uncertain_calls(monitor=True)
 
-    def test_inject_false_is_transient_proven_non_send(self) -> None:
-        """Real _schedule_plugin_message_injection returning False (no connected adapter) -> transient_non_send, proven_non_send=True, ledger stays enabled; once adapter connected next eligible tick delivers once."""
+    def test_scheduler_exception_converted_to_false(self):
+        self._check_uncertain_calls(monitor=False)
+
+    def _check_uncertain_calls(self, *, monitor):
+        from gateway import session_context
+        from hermes_cli import plugins
+
+        hd, ho, hs = map(_import_mod, ("host_driver", "handoff", "host_store"))
+        board, tenant, task = "board-diag", "t-diag", "t_1234abcd"
+        self._setup_standard_profiles(board=board, tenant=tenant)
+        path = self._create_board(board) / "hermes-kanban-manual"
+        clock = ho.SyntheticClock(BASE_TS)
+        scope = ho.Scope(board, tenant, task, 1)
+        recipient = ho.PrincipalContext("recipient", scope)
+        calls = []
+        armed = []
+
+        def schedule(**request):
+            calls.append(request["content"])
+            if "kind=stale " in request["content"]:
+                tokens = session_context.set_session_vars(
+                    platform="slack", chat_id="C-SYN-ORCH", session_id="sess-diag", profile="orch",
+                )
+                try:
+                    pre = delivery.on_pre_llm_call(session_id="sess-diag", turn_id="turn-diag",
+                                                   platform="slack", user_message=request["content"])
+                    armed.append(pre["context"].split("Reply with this exact line: ")[-1])
+                finally:
+                    session_context.clear_session_vars(tokens)
+            if not monitor:
+                raise RuntimeError("scheduler fault")
+            return False
+
+        plugins.publish_gateway_message_host(self, schedule)
+        self.addCleanup(plugins.clear_published_gateway_message_host, self)
+
+        def activity():
+            return hs.open_board_store(board, open_ledger=False, open_activity=True, open_receiver=False)
+
+        with activity() as bs:
+            store = bs.activity_store
+            for i, tid in enumerate((task, "t_1234abce", "t_1234abcf"), 1):
+                self._insert_running_card(board, task_id=tid, assignee="assignee", tenant=tenant,
+                                          run_id=i, started_at=BASE_TS)
+                store.sync_task_state(board, tenant, tid, i, "assignee", "running", "manual:assignee", None)
+            store.set_task_hold(board_id=board, tenant_id=tenant, task_id="t_1234abce", hold_reason="approval")
+            svc = ho.OfflineHandoffService(store, clock)
+            first, pending = [svc._create_handoff_immediate_route_unavailable(
+                ho.PrincipalContext("assignee", scope),
+                ho.HandoffPayload(key, "recipient", "decision", "ack", "one", "two", "check"),
+            ) for key in ("first", "second")]
+            svc.ack_handoff(recipient, handoff_id=first.handoff_id, origin_comment_id=first.comment_id)
+            initial = store.list_attempts(pending.handoff_id)
+            self.assertEqual([a.status for a in initial], ["failed"])
+            clock.advance(600)
+            progress = ho.PrincipalContext("assignee", ho.Scope(board, tenant, "t_1234abcf", 3))
+            svc.record_progress(progress, evidence="step")
+
+        if monitor:
+            status = path / "scan-status.json"
+            for profile in ("orch", "recipient"):
+                self._write_profile_config(profile, policy_boards=[{"board": board, "tenant": tenant}])
+                ctx, mgr = self._make_real_ctx(profile)
+                with self._enter_profile(profile):
+                    reg = hd.wire_host_driver(ctx)
+                    self.assertTrue(reg.registered, reg.reason)
+                    self.addCleanup(reg.unload)
+                    self.assertIsNone(reg.delivery)
+                    for platform in ("slack", "a2a"):
+                        self.assertEqual(len(mgr.get_platform_handler_factories(platform)), 1)
+                    if profile == "orch":
+                        for delta, stale in ((0, 0), (299, 0), (1, 1), (300, 1)):
+                            clock.advance(delta)
+                            engine = hd.HostDriverEngine(scope=reg.driver._scope, clock=clock.now,
+                                                         registered_policy=reg.driver._engine._registered_policy)
+                            with self.assertLogs(hd.__name__, level="INFO") as logs:
+                                result = engine.run_boards()
+                            self.assertTrue(result["boards"][board]["ok"], result)
+                            self.assertIn(f"stale={stale}", "\n".join(logs.output))
+                            doc = json.loads(status.read_text())
+                            self.assertEqual((doc["scan_code"], doc["scanned_at"], doc["deliveries"]),
+                                             ("self_delivery_unconfigured", clock.now(), []))
+                            engine.shutdown()
+                    else:
+                        before = status.read_bytes()
+                        self.assertEqual(reg.driver._engine.run_boards()["boards"][board]["code"], "not_orchestrator")
+                        self.assertEqual(status.read_bytes(), before)
+                    reg.unload()
+            self.assertFalse((path / "ledger.db").exists())
+            with activity() as bs:
+                self.assertEqual(bs.activity_store.list_attempts(pending.handoff_id), initial)
+            self.assertEqual(calls, [])
+            self._setup_standard_profiles(board=board, tenant=tenant)
+        else:
+            clock.advance(600)
+
+        for delta in (0, 1200):
+            clock.advance(delta)
+            with activity() as bs:
+                svc = ho.OfflineHandoffService(bs.activity_store, clock)
+                for tid, run in (("t_1234abce", 2), ("t_1234abcf", 3)):
+                    actor = ho.PrincipalContext("assignee", ho.Scope(board, tenant, tid, run))
+                    self.assertTrue(svc.record_progress(actor, evidence=f"step-{clock.now()}").advanced)
+            for profile in ("orch", "recipient"):
+                _, _, _, delivery, engine = self._build_instance(profile, clock=clock.now)
+                with self._enter_profile(profile):
+                    result = engine.run_boards()["boards"][board]
+                    if profile == "orch" and not delta:
+                        self.assertEqual(len(armed), 1)
+                        self.assertTrue(armed[0].startswith("KMW-RECEIPT/2 "))
+                        delivery.on_post_llm_call(session_id="sess-diag", turn_id="turn-diag",
+                                                  assistant_response=armed[0])
+                        self.assertEqual(delivery.drain_board_deliveries(board)[0]["status"], "unknown")
+                engine.shutdown()
+                self.assertTrue(result["ok"], result)
+                self.assertFalse(delivery._pending)
+                self.assertFalse(delivery._armed_turns)
+            self.assertEqual(len(calls), 2, calls)
+            self.assertIn("kind=stale ", calls[0])
+            self.assertIn("kind=h1 ", calls[1])
+            with activity() as bs:
+                svc = ho.OfflineHandoffService(bs.activity_store, clock)
+                self.assertTrue(svc.get_handoff(recipient, first.handoff_id).acked)
+                self.assertFalse(svc.get_handoff(recipient, pending.handoff_id).acked)
+                self.assertEqual([a.status for a in bs.activity_store.list_attempts(pending.handoff_id)],
+                                 ["failed", "unknown"])
+
+    def test_inject_false_is_unknown_after_call(self) -> None:
+        """Direct engine bypasses the disconnected tick gate; False cannot prove non-send."""
         ho = _import_mod("handoff")
         el = _import_mod("episode_ledger")
 
@@ -1278,8 +1406,8 @@ class HostLocalReceiptTests(unittest.TestCase):
         with self._enter_profile("orch"):
             r1 = eng_orch.run_boards()
         c1 = r1["boards"]["board-f"]["scan"]["cards"][0]
-        self.assertEqual(c1["delivery_status"], "transient_non_send")
-        self.assertEqual(c1["committed_ledger_state"], "retry_wait")
+        self.assertEqual(c1["delivery_status"], "unknown")
+        self.assertEqual(c1["committed_ledger_state"], "unknown")
         self.assertEqual(stub.requests, [])
 
         # Ledger stays enabled!
@@ -1287,20 +1415,20 @@ class HostLocalReceiptTests(unittest.TestCase):
         self.addCleanup(conn.close)
         self.assertFalse(el.read_diagnostics(conn, shard_id="kmw:board-f").disabled)
 
-        # Connect adapter and advance past transient backoff -> next eligible tick delivers ONCE.
+        # Reconnection does not authorize replay of an uncertain call.
         gw.connected_platforms["orch"] = {"slack"}
         clock.advance(600)
         with self._enter_profile("orch"):
             r2 = eng_orch.run_boards()
         c2 = r2["boards"]["board-f"]["scan"]["cards"][0]
-        self.assertEqual(c2["delivery_status"], "accepted")
-        self.assertTrue(c2["live_receipt"])
-        self.assertEqual(len(stub.requests_for_profile("orch")), 1)
+        self.assertEqual(c2["delivery_status"], "not_attempted")
+        self.assertFalse(c2["live_receipt"])
+        self.assertEqual(stub.requests, [])
 
     # ── Boot window: no published injector -> transient_non_send, ledger enabled ──
 
     def test_boot_window_inject_unavailable_is_transient_and_ledger_stays_enabled(self) -> None:
-        """Boot window with _HERMES_GATEWAY=1 but no published injector -> inject_message returns False -> transient_non_send, ledger enabled; after publish next eligible tick delivers."""
+        """Before injector publication defer without calling; after publication deliver once."""
         ho = _import_mod("handoff")
         el = _import_mod("episode_ledger")
 
@@ -2671,7 +2799,7 @@ class HostLocalReceiptTests(unittest.TestCase):
         self._create_board("board-held-bf")
         self._create_board("board-unheld-bf")
 
-        # Publish disconnected-adapter gateway host (inject returns False -> fast proven non-send).
+        # Publish a gateway that returns False without waiting for a receipt.
         inject_calls: list[dict] = []
         marker = object()
         hplugins.publish_gateway_message_host(
@@ -2721,7 +2849,7 @@ class HostLocalReceiptTests(unittest.TestCase):
                         episode_key=f"board-held-bf:t-held-bf:{tid}:{idx + 1}:0:{BASE_TS}",
                     )
                     out = reg.delivery.deliver(req)
-                    self.assertEqual(out.status, "transient_non_send")
+                    self.assertEqual(out.status, "unknown")
 
         self.assertEqual(len(inject_calls), total_held)
         drained_a = reg.delivery.drain_board_deliveries("board-held-bf")
@@ -2732,7 +2860,7 @@ class HostLocalReceiptTests(unittest.TestCase):
         )
         self.assertEqual([d["task"] for d in drained_a], expected_phase_a)
         self.assertTrue(
-            all(d["board"] == "board-held-bf" and d["status"] == "transient_non_send" for d in drained_a)
+            all(d["board"] == "board-held-bf" and d["status"] == "unknown" for d in drained_a)
         )
         self.assertEqual(
             phase_a_warns,
@@ -2762,7 +2890,7 @@ class HostLocalReceiptTests(unittest.TestCase):
                         episode_key=f"board-held-bf:t-held-bf:{tid}:{idx + 1}:0:{BASE_TS}",
                     )
                     out = reg.delivery.deliver(req)
-                    self.assertEqual(out.status, "transient_non_send")
+                    self.assertEqual(out.status, "unknown")
                 for idx, tid in enumerate(expected_unheld_b):
                     req = wd.DeliveryRequest(
                         kind="stale_card",
@@ -3195,8 +3323,8 @@ class HostLocalReceiptTests(unittest.TestCase):
         self.assertEqual(final_rec["run"], 1)
         self.assertEqual(final_rec["target"], "orch")
         self.assertEqual(final_rec["source"], "base")
-        self.assertEqual(final_rec["status"], "transient_non_send")
-        self.assertEqual(final_rec["reason"], "gateway_injection_unavailable")
+        self.assertEqual(final_rec["status"], "unknown")
+        self.assertEqual(final_rec["reason"], "inject_returned_false")
         for secret_key in ("nonce", "send_nonce", "loc", "receipt", "receipt_id"):
             self.assertNotIn(secret_key, final_rec)
 

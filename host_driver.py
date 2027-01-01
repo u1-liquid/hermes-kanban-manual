@@ -31,6 +31,7 @@ import asyncio
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 import inspect
 import logging
 import math
@@ -579,6 +580,13 @@ class _HeldBoardState:
     tick_box: dict[str, Any]
 
 
+def _monitor_allowed(ctx: Any) -> bool:
+    try:
+        return ctx.process_role() == "gateway" and ctx._gateway_injection_allowed() is True
+    except Exception:
+        return False
+
+
 class HostDriverEngine:
     """Synchronous per-board driver engine (one instance per plugin instance, injectable deps)."""
 
@@ -587,6 +595,7 @@ class HostDriverEngine:
         *,
         scope: host_policy.PluginScope,
         policy: host_policy.HostPolicy | None = None,
+        registered_policy: host_policy.HostPolicy | None = None,
         policy_loader: Callable[[], host_policy.PolicyLoadResult] | None = None,
         orchestrator_resolver: Any | None = None,
         clock: Callable[[], int | float] | None = None,
@@ -632,6 +641,7 @@ class HostDriverEngine:
 
         self._scope = scope
         self._policy = policy
+        self._registered_policy = registered_policy
         self._policy_loader = policy_loader
         self._orchestrator_resolver = (
             host_policy.build_root_orchestrator_resolver()
@@ -1140,6 +1150,48 @@ class HostDriverEngine:
         finally:
             board_store.close()
 
+    def _monitor_board(
+        self, slug: str, *, owner: str, policy: host_policy.HostPolicy,
+        orch_res: host_policy.OrchestratorResolution,
+    ) -> dict[str, Any]:
+        """Read activity without projecting task state or admitting any notices."""
+        guard_ok, reason = self._dispatcher_guard()
+        if not guard_ok:
+            return {"ok": False, "held": False, "code": reason}
+        lock = self._acquire_runner_lock(slug, profile=owner, instance=self._instance_id, clock=self._clock)
+        if not lock.acquired or lock.lease is None:
+            return {"ok": False, "held": False, "code": lock.reason}
+        try:
+            now = self._safe_now()
+            if now is None:
+                return {"ok": False, "held": False, "code": "invalid_clock"}
+            with self._open_board_store(slug, open_ledger=False, open_activity=True, open_receiver=False) as store:
+                service = handoff.OfflineHandoffService(store.activity_store, _ClockAdapter(self._clock))
+                runtime = watchdog.OfflineH1Runtime(service=service, principal_resolver=lambda: None)
+                scopes = frozenset(s for s in policy.approved_scopes() if s.tenant is not None)
+                stale = 0
+                for snap in self._snapshot_provider_factory(slug)():
+                    decision = watchdog.evaluate_card_with_activity(
+                        snap, now_ts=now, approved_scopes=scopes, h1_runtimes=(runtime,),
+                    )
+                    if decision.reason in ("activity_store_error", "ambiguous_activity_state"):
+                        return {"ok": False, "held": False, "code": decision.reason}
+                    stale += decision.eligible
+                if (self._stopped or self._resolve_policy(owner).policy != policy
+                        or not _monitor_allowed(self._scope.ctx)
+                        or self._orchestrator_resolver.resolve(slug) != orch_res):
+                    return {"ok": False, "held": False, "code": "monitor_interrupted"}
+                code = "self_delivery_unconfigured"
+                store.write_scan_status({
+                    "owner": owner, "instance": self._instance_id, "orchestrator": owner,
+                    "orchestrator_source": orch_res.source, "scanned_at": now,
+                    "scan_code": code, "deliveries": [],
+                })
+                logger.info("self_delivery_unconfigured: board=%s stale=%d", slug, stale)
+                return {"ok": True, "held": False, "code": code}
+        finally:
+            lock.lease.release()
+
     def run_boards(self) -> dict[str, Any]:
         """Run one synchronous tick across approved boards."""
         if self._stopped:
@@ -1177,6 +1229,15 @@ class HostDriverEngine:
             }
         policy = pol_res.policy
 
+        registered = self._registered_policy
+        monitoring = registered is not None and registered.self_delivery is None
+        if (registered is not None and policy.self_delivery != registered.self_delivery) or (
+            monitoring and (policy != registered or not _monitor_allowed(self._scope.ctx))
+        ):
+            for held_slug in list(self._held_boards):
+                self.drain(held_slug, blocking=False)
+            return {"ok": False, "reason": "driver_policy_changed", "owner": owner, "boards": {}}
+
         try:
             raw_slugs = self._list_boards(policy.board_names())
         except host_board.HostBoardError as exc:
@@ -1210,6 +1271,8 @@ class HostDriverEngine:
         for slug in enumerated_slugs:
             if self._stopped:
                 break
+            if monitoring and not any(entry.tenant is not None for entry in policy.entries_for_board(slug)):
+                continue
             orch_res = self._orchestrator_resolver.resolve(slug)
             if orch_res.status != "mapped" or orch_res.profile != owner:
                 skip_reason = (
@@ -1234,7 +1297,8 @@ class HostDriverEngine:
                 continue
 
             try:
-                board_results[slug] = self._run_held_board(
+                scan = self._monitor_board if monitoring else self._run_held_board
+                board_results[slug] = scan(
                     slug,
                     owner=owner,
                     policy=policy,
@@ -1295,7 +1359,7 @@ class HostDriverEngine:
 
         # Phase 2: H1-only sub-step for unheld policy slugs with a non-null tenant scope.
         for slug in enumerated_slugs:
-            if self._stopped:
+            if monitoring or self._stopped:
                 break
             if slug in self._held_boards:
                 continue
@@ -1499,6 +1563,7 @@ class HostAsyncDriver:
         self._drained: bool = False
         self._last_shutdown_result: Any = None
         self._task: asyncio.Task[Any] | None = None
+        self._adapters: dict[str, Any] = {}
         self._tick_lock = threading.Lock()
         self._shutdown_lock = threading.Lock()
 
@@ -1604,7 +1669,8 @@ class HostAsyncDriver:
                 return {"ok": True, "skipped": True, "reason": "estop_engaged"}
 
             try:
-                connected = bool(getattr(adapter, "is_connected", False))
+                adapters = self._adapters.values() if self._adapters else (adapter,)
+                connected = any(getattr(current, "is_connected", False) for current in adapters)
             except Exception:
                 connected = False
             if not connected:
@@ -2136,21 +2202,20 @@ def wire_host_driver(ctx: Any) -> HostDriverRegistration:
     policy = pol_res.policy
 
     if policy.self_delivery is None:
-        if any(entry.tenant is not None for entry in policy.boards):
+        has_tenant = any(entry.tenant is not None for entry in policy.boards)
+        if has_tenant:
             logger.warning(
                 "self_delivery_unconfigured: owner=%s configured with tenant boards without self_delivery",
                 owner,
             )
-        tool_runtime = build_host_tool_runtime(scope=scope, engine=None, delivery=None)
-        return HostDriverRegistration(
-            registered=False,
-            owner=owner,
-            platform=None,
-            reason="self_delivery_unconfigured",
-            tool_runtime=tool_runtime,
-        )
+        if not has_tenant or not _monitor_allowed(ctx):
+            tool_runtime = build_host_tool_runtime(scope=scope, engine=None, delivery=None)
+            return HostDriverRegistration(
+                registered=False, owner=owner, platform=None,
+                reason="self_delivery_unconfigured", tool_runtime=tool_runtime,
+            )
 
-    platform = policy.self_delivery.platform
+    platform = policy.self_delivery.platform if policy.self_delivery else None
     engine_ref: list[HostDriverEngine] = []
 
     def _engine_stopped() -> bool:
@@ -2168,7 +2233,7 @@ def wire_host_driver(ctx: Any) -> HostDriverRegistration:
         st = engine_ref[0]._held_boards.get(slug)
         return None if st is None else st.board_store.activity_store
 
-    delivery = host_delivery.HostDelivery(
+    delivery = None if policy.self_delivery is None else host_delivery.HostDelivery(
         scope=scope,
         self_delivery=policy.self_delivery,
         stop_predicate=_engine_stopped,
@@ -2177,16 +2242,17 @@ def wire_host_driver(ctx: Any) -> HostDriverRegistration:
     )
     engine = HostDriverEngine(
         scope=scope,
-        route_resolver=delivery.resolve_route,
-        delivery_sink=delivery.deliver,
-        delivery_records_provider=delivery.drain_board_deliveries,
+        registered_policy=policy,
+        route_resolver=delivery.resolve_route if delivery else None,
+        delivery_sink=delivery.deliver if delivery else None,
+        delivery_records_provider=delivery.drain_board_deliveries if delivery else None,
     )
     engine_ref.append(engine)
     driver = HostAsyncDriver(engine=engine, scope=scope)
 
-    def _kmw_platform_factory(native: Any, adapter: Any) -> None:
+    def _kmw_platform_factory(native: Any, adapter: Any, *, connected_platform: str = platform or "slack") -> None:
         del native
-        if driver.stopped or driver.task is not None:
+        if driver.stopped:
             return
         connect_scope = host_policy.scope_ok(
             scope,
@@ -2200,6 +2266,9 @@ def wire_host_driver(ctx: Any) -> HostDriverRegistration:
                 connect_scope.reason,
                 owner,
             )
+            return
+        driver._adapters[connected_platform] = adapter
+        if driver.task is not None:
             return
         coro = driver.run(adapter)
         try:
@@ -2218,12 +2287,16 @@ def wire_host_driver(ctx: Any) -> HostDriverRegistration:
     def host_unload() -> None:
         driver.unload()
 
-    ctx.register_platform_handler(platform, _kmw_platform_factory)
+    if platform is None:
+        ctx.register_platform_handler("slack", _kmw_platform_factory)
+        ctx.register_platform_handler("a2a", partial(_kmw_platform_factory, connected_platform="a2a"))
+    else:
+        ctx.register_platform_handler(platform, _kmw_platform_factory)
     register_hook = getattr(ctx, "register_hook", None)
-    if callable(register_hook):
+    if delivery is not None and callable(register_hook):
         register_hook("pre_llm_call", delivery.on_pre_llm_call)
         register_hook("post_llm_call", delivery.on_post_llm_call)
-    else:
+    elif delivery is not None:
         logger.warning(
             "Host driver context lacks register_hook; delivery hooks not registered for owner=%s",
             owner,

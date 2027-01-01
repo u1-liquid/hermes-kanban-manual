@@ -632,6 +632,8 @@ def validate_policy(raw: Any, *, owner: str) -> PolicyLoadResult:
             )
         )
 
+    if "self_delivery" in raw and raw["self_delivery"] is None:
+        return _invalid_policy("self_delivery_origin_invalid", "self_delivery_not_mapping")
     self_delivery, sd_reason, sd_detail = _validate_self_delivery(
         raw.get("self_delivery"),
         owner=clean_owner,

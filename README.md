@@ -49,10 +49,11 @@ recalculate readiness for pending, blocked or timed cards.
 
 ## Optional reminders
 
-The watchdog checks running cards on connection and every **10 minutes**.
-After **15 minutes** without new progress, the next eligible scan notifies
-the board's orchestrator. Monitoring follows the card across Gateway restarts,
-regardless of whether work started via Slack, A2A or the CLI.
+The watchdog checks running cards on connection and every **10 minutes**
+while connected. After **15 minutes** without new progress, a card that
+isn't on hold is stale. With delivery configured, the next eligible scan
+can request a check by the board's orchestrator. The watchdog never changes
+card state, resumes work or repeats unanswered questions.
 
 **Report progress.** The current owner can call `kanban_progress` with
 `run_id` and `evidence`, or post a comment like this for run `42`:
@@ -88,10 +89,27 @@ boards:
     activity_tools: true
 ```
 
-Match the tenant to the cards. For delivery, each receiving profile needs an approved
-`allow_gateway_injection: true` setting and a `self_delivery.origin` pointing
-to a dedicated DM with a prior human message. Test routing and acknowledgement
-on a test board before enabling live reminders.
+Match the tenant to the cards. Without `self_delivery`, the policy above
+enables tools only unless the profile also has explicit approval through
+`allow_gateway_injection: true`. With that approval, a Slack or A2A connection
+starts **diagnostics only**. The orchestrator logs the stale count and writes
+`scan_code: self_delivery_unconfigured` to the board's private
+`hermes-kanban-manual/scan-status.json`. These scans neither wake an agent nor
+consume stale or handoff attempts. The count is not a delivery backlog.
+
+For delivery, give each receiving profile that approval and a verified
+`self_delivery.origin` pointing to its own dedicated DM with a prior human
+message. Reload the plugin after changing policy. A connection, an attached
+CLI or an A2A credential does not identify the run's original conversation.
+There is no automatic fallback to another session. Test routing and
+acknowledgement on a test board before enabling live reminders.
+
+An unpublished Gateway injector can defer a check before submission. Once
+called, a false return or exception leaves delivery unknown; the watchdog
+does not retry that uncertain attempt. A true return still needs an exact
+receipt. Before upgrading, inspect existing `gateway_injection_unavailable`
+retries: older versions could record an uncertain call as a non-send. The
+plugin does not migrate or reset those records.
 
 ## Development
 

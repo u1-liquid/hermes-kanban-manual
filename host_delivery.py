@@ -23,9 +23,8 @@ Key contracts:
   `loc` (32 hex) and `receipt` (64 hex); one-line payload `KMW-CHECK/2 ...` (stale appends
   `orch=<profile> src=<base|override>` from revalidation). Never sends `request.prompt`.
 - Sink: registers self-pending table entry, calls `ctx.inject_message(payload, origin=...)`,
-  handles `False` (`transient_non_send`, `proven_non_send=True`, never `missing_auth_or_config`),
-  exception (`unknown`, `proven_non_send=False`), and `True` (wait up to 240 s for `post_llm_call`
-  receipt, else `unknown`/`local_receipt_timeout`), removing the table entry in `finally`.
+  treats `False` and exceptions as unknown, and on `True` waits up to 240 s for `post_llm_call`
+  receipt (else `unknown`/`local_receipt_timeout`), removing the table entry in `finally`.
 - Local guard (`pre_llm_call`) & receipt observer (`post_llm_call`): exact-line match,
   fresh read-only snapshot + `evaluate_card_with_activity` / H1 replay finding exactly one matching
   `loc`, single-use `<leaf>/receiver.db` insert (900 s expiry), heartbeat inspection slot
@@ -656,9 +655,10 @@ class HostDelivery:
             source: str | None = None,
             detail: str | None = None,
             persist_outcome: bool = True,
+            transient: bool = False,
         ) -> watchdog.DeliveryOutcome:
             out = watchdog.DeliveryOutcome(
-                status="route_unavailable",
+                status="transient_non_send" if transient else "route_unavailable",
                 proven_non_send=True,
                 reason=reason,
                 live_receipt=False,
@@ -815,6 +815,12 @@ class HostDelivery:
         if not callable(inject_fn):
             return _refuse("gateway_injection_unavailable", target=target, source=src, detail="inject_message_missing")
 
+        # Only a pre-call absence proves we did not submit. The host also maps
+        # scheduler exceptions to False, even when submission is uncertain.
+        manager = getattr(self._scope.ctx, "_manager", None)
+        if getattr(manager, "has_gateway_message_injector", None) is False:
+            return _refuse("gateway_injection_unavailable", target=target, source=src, transient=True)
+
         pending = _PendingDelivery(
             nonce=nonce,
             kind=payload_kind,
@@ -857,9 +863,9 @@ class HostDelivery:
             else:
                 if injected is False:
                     outcome = watchdog.DeliveryOutcome(
-                        status="transient_non_send",
-                        proven_non_send=True,
-                        reason="gateway_injection_unavailable",
+                        status="unknown",
+                        proven_non_send=False,
+                        reason="inject_returned_false",
                         live_receipt=False,
                     )
                 elif injected is True:

@@ -2547,8 +2547,68 @@ class HostDriverTests(unittest.TestCase):
 
     # ── Driver Wiring Detector 2 ────────────────────────────────────────────
 
+    def test_monitor_reconnect_and_consent_drift(self):
+        hd = _import_mod("host_driver")
+        served = ["default", "syn-orch"]
+        self._create_profile("default", orchestrator_profile="syn-orch")
+        self._create_profile("syn-orch")
+        self._write_gateway_state(served)
+        status = self._create_board("board-wire") / "hermes-kanban-manual" / "scan-status.json"
+        policy = {"version": 2, "boards": [{"board": "board-wire", "tenant": "t-wire", "activity_tools": True}]}
+
+        class Context(_FakeHostRegisterContext):
+            consent = False
+
+            def _gateway_injection_allowed(self):
+                return self.consent
+
+        ctx = Context(owner_profile="syn-orch", served_profiles=served, policy_data=policy)
+
+        async def scenario():
+            self.assertFalse(hd.wire_host_driver(ctx).registered)
+            self.assertFalse(ctx.platform_handlers)
+            ctx.consent = True
+            policy["self_delivery"] = None
+            self.assertFalse(hd.wire_host_driver(ctx).registered)
+            del policy["self_delivery"]
+            reg = hd.wire_host_driver(ctx)
+            factories = dict(ctx.platform_handlers)
+            old, replacement, peer = _FakeAdapter(), _FakeAdapter(connected=False), _FakeAdapter(connected=False)
+            try:
+                factories["slack"](None, old)
+                factories["a2a"](None, peer)
+                factories["slack"](None, replacement)
+                self.assertEqual(len(ctx.spawned_tasks), 1)
+                self.assertEqual((await reg.driver.tick_once(old))["reason"], "adapter_disconnected")
+                self.assertFalse(status.exists())
+                peer.is_connected = True
+                self.assertTrue((await reg.driver.tick_once(old))["boards"]["board-wire"]["ok"])
+                before = status.read_bytes()
+                ctx.consent = False
+                self.assertFalse((await reg.driver.tick_once(old))["ok"])
+                ctx.consent = True
+                policy["self_delivery"] = {"origin": {"platform": "slack", "chat_id": "D123"}}
+                self.assertFalse((await reg.driver.tick_once(old))["ok"])
+                self.assertEqual(status.read_bytes(), before)
+            finally:
+                reg.unload()
+                await asyncio.wait([reg.driver.task], timeout=5)
+                self.assertTrue(reg.driver.task.done())
+                if not reg.driver.task.cancelled():
+                    reg.driver.task.result()
+            factories["a2a"](None, peer)
+            self.assertEqual(len(ctx.spawned_tasks), 1)
+            configured = hd.wire_host_driver(ctx)
+            self.addCleanup(configured.unload)
+            del policy["self_delivery"]
+            self.assertEqual(configured.driver._engine.run_boards()["reason"], "driver_policy_changed")
+            self.assertEqual(status.read_bytes(), before)
+
+        with self._enter_profile("syn-orch"):
+            asyncio.run(scenario())
+
     def test_register_without_self_delivery_registers_no_driver(self) -> None:
-        """Driver Wiring Detector 2: policy lacking self_delivery registers tools only; logs self_delivery_unconfigured for tenant boards; register errors logged and never raise."""
+        """Without consent or tenant, no self_delivery means tools only; registration errors stay isolated."""
         pkg = _load_package()
         hd = _import_mod("host_driver")
 

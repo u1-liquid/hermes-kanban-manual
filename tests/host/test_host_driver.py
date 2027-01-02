@@ -21,6 +21,7 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+import test_host_local_receipt as receipt
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -165,6 +166,12 @@ class _FakeHostRegisterContext(_FakePluginContext):
 class HostDriverTests(unittest.TestCase):
     """host_driver.py tests in isolated TMPDIR fixture roots."""
 
+    def assert_factories(self, ctx, *extra):
+        from gateway.config import Platform
+        from gateway.platform_registry import platform_registry
+        expected = {p.value for p in Platform} | platform_registry.registered_names() | set(extra)
+        self.assertCountEqual([p for p, _ in ctx.platform_handlers], expected)
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(dir=_temp_base_dir(), prefix="hostdrv_")
         self.addCleanup(self._tmp.cleanup)
@@ -267,6 +274,9 @@ class HostDriverTests(unittest.TestCase):
 
         kanban_db_boards.create_board(slug, name=f"Board {slug}")
         return kanban_db.board_dir(slug)
+
+    def _claim(self, slug, task, tenant, run=1, owner='syn-orch'):
+        return receipt.HostLocalReceiptTests._claim(self, slug, task, tenant, run, owner, BASE_TS)
 
     def _insert_running_card(
         self,
@@ -751,22 +761,8 @@ class HostDriverTests(unittest.TestCase):
             self._create_profile("syn-assignee")
             self._write_gateway_state(served)
             self._create_board("board-reload")
-            self._insert_running_card(
-                "board-reload",
-                task_id="t_aa000001",
-                assignee="syn-assignee",
-                tenant="t-reload",
-                run_id=1,
-                started_at=BASE_TS,
-            )
-            self._insert_running_card(
-                "board-reload",
-                task_id="t_aa000002",
-                assignee="syn-assignee",
-                tenant="t-reload",
-                run_id=2,
-                started_at=BASE_TS,
-            )
+            self._claim('board-reload', 't_aa000001', 't-reload')
+            self._claim('board-reload', 't_aa000002', 't-reload', 2)
 
             clock = ho.SyntheticClock(BASE_TS + 1200)
             in_delivery = threading.Event()
@@ -872,14 +868,7 @@ class HostDriverTests(unittest.TestCase):
             self._create_profile("syn-assignee")
             self._write_gateway_state(served)
             bdir = self._create_board("board-fence")
-            self._insert_running_card(
-                "board-fence",
-                task_id="t_bb000001",
-                assignee="syn-assignee",
-                tenant="t-fence",
-                run_id=1,
-                started_at=BASE_TS,
-            )
+            self._claim('board-fence', 't_bb000001', 't-fence')
 
             clock_f = ho.SyntheticClock(BASE_TS + 1200)
             in_send_f = threading.Event()
@@ -977,14 +966,7 @@ class HostDriverTests(unittest.TestCase):
         self._create_profile("syn-assignee")
         self._write_gateway_state(served)
         bdir = self._create_board("board-kill")
-        self._insert_running_card(
-            "board-kill",
-            task_id="t_cc000001",
-            assignee="syn-assignee",
-            tenant="t-kill",
-            run_id=1,
-            started_at=BASE_TS,
-        )
+        self._claim('board-kill', 't_cc000001', 't-kill')
 
         clock = ho.SyntheticClock(BASE_TS + 1200)
         in_send = threading.Event()
@@ -1092,14 +1074,7 @@ class HostDriverTests(unittest.TestCase):
         self._create_profile("syn-assignee")
         self._write_gateway_state(served)
         self._create_board("board-handover")
-        self._insert_running_card(
-            "board-handover",
-            task_id="t_dd000001",
-            assignee="syn-assignee",
-            tenant="t-ho",
-            run_id=1,
-            started_at=BASE_TS,
-        )
+        self._claim('board-handover', 't_dd000001', 't-ho', 1, 'syn-orch-x')
 
         clock = ho.SyntheticClock(BASE_TS + 1200)
         injects_x: list[str] = []
@@ -1159,14 +1134,7 @@ class HostDriverTests(unittest.TestCase):
         # Edit isolated root config.yaml between ticks (no plugin reload, no cache clear):
         # change base orchestrator from syn-orch-x to syn-orch-y, and add a new due card t_dd000002.
         self._create_profile("default", orchestrator_profile="syn-orch-y")
-        self._insert_running_card(
-            "board-handover",
-            task_id="t_dd000002",
-            assignee="syn-assignee",
-            tenant="t-ho",
-            run_id=2,
-            started_at=BASE_TS,
-        )
+        self._claim('board-handover', 't_dd000002', 't-ho', 2, 'syn-orch-y')
         clock.advance(600)
 
         # Tick 2: X sees orchestrator changed -> hands over without injecting; zero ledger_error.
@@ -1522,15 +1490,8 @@ class HostDriverTests(unittest.TestCase):
         self._create_profile("syn-assignee")
         self._write_gateway_state(served)
         self._create_board("board-ll")
-        self._insert_running_card(
-            "board-ll", task_id="t_aa111111", assignee="syn-assignee", tenant="t-ll", run_id=1, started_at=BASE_TS
-        )
-        self._insert_running_card(
-            "board-ll", task_id="t_aa222222", assignee="syn-assignee", tenant="t-ll", run_id=2, started_at=BASE_TS
-        )
-        self._insert_running_card(
-            "board-ll", task_id="t_aa333333", assignee="syn-assignee", tenant="t-ll", run_id=3, started_at=BASE_TS
-        )
+        for run, task in enumerate(('t_aa111111', 't_aa222222', 't_aa333333'), 1):
+            self._claim('board-ll', task, 't-ll', run)
 
         clock = ho.SyntheticClock(BASE_TS + 1200)
         delivered: list[str] = []
@@ -2464,7 +2425,7 @@ class HostDriverTests(unittest.TestCase):
             ):
                 self.assertIn(tool_name, ctx.tools)
 
-            self.assertEqual(len(ctx.platform_handlers), 1)
+            self.assert_factories(ctx, 'syn')
             platform_name, factory = ctx.platform_handlers[0]
             self.assertEqual(platform_name, "syn")
             self.assertTrue(callable(factory))
@@ -2547,8 +2508,68 @@ class HostDriverTests(unittest.TestCase):
 
     # ── Driver Wiring Detector 2 ────────────────────────────────────────────
 
+    def test_monitor_reconnect_and_consent_drift(self):
+        hd = _import_mod("host_driver")
+        served = ["default", "syn-orch"]
+        self._create_profile("default", orchestrator_profile="syn-orch")
+        self._create_profile("syn-orch")
+        self._write_gateway_state(served)
+        status = self._create_board("board-wire") / "hermes-kanban-manual" / "scan-status.json"
+        policy = {"version": 2, "boards": [{"board": "board-wire", "tenant": "t-wire", "activity_tools": True}]}
+
+        class Context(_FakeHostRegisterContext):
+            consent = False
+
+            def _gateway_injection_allowed(self):
+                return self.consent
+
+        ctx = Context(owner_profile="syn-orch", served_profiles=served, policy_data=policy)
+
+        async def scenario():
+            self.assertFalse(hd.wire_host_driver(ctx).registered)
+            self.assertFalse(ctx.platform_handlers)
+            ctx.consent = True
+            policy["self_delivery"] = None
+            self.assertFalse(hd.wire_host_driver(ctx).registered)
+            del policy["self_delivery"]
+            reg = hd.wire_host_driver(ctx)
+            factories = dict(ctx.platform_handlers)
+            self.assert_factories(ctx)
+            old, replacement = _FakeAdapter(), _FakeAdapter(connected=False)
+            try:
+                factories["slack"](None, old)
+                factories["slack"](None, replacement)
+                self.assertEqual(len(ctx.spawned_tasks), 1)
+                self.assertEqual((await reg.driver.tick_once(old))["reason"], "adapter_disconnected")
+                self.assertFalse(status.exists())
+                replacement.is_connected = True
+                self.assertTrue((await reg.driver.tick_once(old))["boards"]["board-wire"]["ok"])
+                before = status.read_bytes()
+                ctx.consent = False
+                self.assertFalse((await reg.driver.tick_once(old))["ok"])
+                ctx.consent = True
+                policy["self_delivery"] = {"origin": {"platform": "slack", "chat_id": "D123"}}
+                self.assertFalse((await reg.driver.tick_once(old))["ok"])
+                self.assertEqual(status.read_bytes(), before)
+            finally:
+                reg.unload()
+                await asyncio.wait([reg.driver.task], timeout=5)
+                self.assertTrue(reg.driver.task.done())
+                if not reg.driver.task.cancelled():
+                    reg.driver.task.result()
+            factories["slack"](None, replacement)
+            self.assertEqual(len(ctx.spawned_tasks), 1)
+            configured = hd.wire_host_driver(ctx)
+            self.addCleanup(configured.unload)
+            del policy["self_delivery"]
+            self.assertEqual(configured.driver._engine.run_boards()["reason"], "driver_policy_changed")
+            self.assertEqual(status.read_bytes(), before)
+
+        with self._enter_profile("syn-orch"):
+            asyncio.run(scenario())
+
     def test_register_without_self_delivery_registers_no_driver(self) -> None:
-        """Driver Wiring Detector 2: policy lacking self_delivery registers tools only; logs self_delivery_unconfigured for tenant boards; register errors logged and never raise."""
+        """Without consent or tenant, no self_delivery means tools only; registration errors stay isolated."""
         pkg = _load_package()
         hd = _import_mod("host_driver")
 
@@ -2695,7 +2716,7 @@ class HostDriverTests(unittest.TestCase):
         with self._enter_profile("syn-orch"):
             pkg.register(ctx)
 
-        self.assertEqual(len(ctx.platform_handlers), 1)
+        self.assert_factories(ctx, 'syn')
         _, factory = ctx.platform_handlers[0]
         self.assertEqual(len(ctx.unload_callbacks), 1)
         host_unload = ctx.unload_callbacks[0]
@@ -2753,7 +2774,7 @@ class HostDriverTests(unittest.TestCase):
             )
             with self._enter_profile("syn-orch"):
                 pkg.register(ctx_b2)
-            self.assertEqual(len(ctx_b2.platform_handlers), 1)
+            self.assert_factories(ctx_b2, 'syn')
             _, factory_b2 = ctx_b2.platform_handlers[0]
             self.assertEqual(len(ctx_b2.unload_callbacks), 1)
             host_unload_b2 = ctx_b2.unload_callbacks[0]
@@ -2778,7 +2799,7 @@ class HostDriverTests(unittest.TestCase):
             )
             with self._enter_profile("syn-orch"):
                 pkg.register(ctx_c)
-            self.assertEqual(len(ctx_c.platform_handlers), 1)
+            self.assert_factories(ctx_c, 'syn')
             _, factory_c = ctx_c.platform_handlers[0]
             self.assertEqual(len(ctx_c.unload_callbacks), 1)
             host_unload_c = ctx_c.unload_callbacks[0]
@@ -2842,14 +2863,7 @@ class HostDriverTests(unittest.TestCase):
         # Subcase A: Deferred drain where injected clock advances between drain() request and in-flight finally.
         with self.subTest(case="deferred_drain_actual_quiesce_time"):
             bdir_def = self._create_board("board-qd-def")
-            self._insert_running_card(
-                "board-qd-def",
-                task_id="t_dd100001",
-                assignee="syn-assignee",
-                tenant="t-qd-def",
-                run_id=1,
-                started_at=BASE_TS,
-            )
+            self._claim('board-qd-def', 't_dd100001', 't-qd-def')
 
             t1 = BASE_TS + 1200
             clock_def = ho.SyntheticClock(t1)
@@ -2971,14 +2985,7 @@ class HostDriverTests(unittest.TestCase):
                 ("board-fc1", "t-fc1", "t_fc100001"),
                 ("board-fc2", "t-fc2", "t_fc200001"),
             ):
-                self._insert_running_card(
-                    b,
-                    task_id=tid,
-                    assignee="syn-assignee",
-                    tenant=t,
-                    run_id=1,
-                    started_at=BASE_TS,
-                )
+                self._claim(b, tid, t)
 
             ctrl_sends: list[str] = []
 
@@ -3040,14 +3047,7 @@ class HostDriverTests(unittest.TestCase):
                 ("board-fa", "t-fa", "t_fa000001"),
                 ("board-fb", "t-fb", "t_fb000001"),
             ):
-                self._insert_running_card(
-                    b,
-                    task_id=tid,
-                    assignee="syn-assignee",
-                    tenant=t,
-                    run_id=1,
-                    started_at=BASE_TS,
-                )
+                self._claim(b, tid, t)
 
             in_send = threading.Event()
             release_send = threading.Event()
@@ -3396,14 +3396,7 @@ class HostDriverTests(unittest.TestCase):
         # (a) Race between post-construction stop re-check and _held_boards assignment.
         with self.subTest(case="unload_races_between_recheck_and_held_assignment"):
             self._create_board("board-asf")
-            self._insert_running_card(
-                "board-asf",
-                task_id="t_1a000001",
-                assignee="syn-assignee",
-                tenant="t-asf",
-                run_id=1,
-                started_at=BASE_TS,
-            )
+            self._claim('board-asf', 't_1a000001', 't-asf')
 
             sends: list[tuple[str, bool]] = []
             hook_fired = threading.Event()
@@ -3516,14 +3509,7 @@ class HostDriverTests(unittest.TestCase):
         # (b) Unload completes during _open_held_board construction before post-recheck.
         with self.subTest(case="unload_during_construction_before_post_recheck"):
             self._create_board("board-asf-post")
-            self._insert_running_card(
-                "board-asf-post",
-                task_id="t_1a000002",
-                assignee="syn-assignee",
-                tenant="t-asf-post",
-                run_id=1,
-                started_at=BASE_TS,
-            )
+            self._claim('board-asf-post', 't_1a000002', 't-asf-post')
 
             post_sends: list[tuple[str, bool]] = []
             post_hook_fired = threading.Event()
@@ -3674,7 +3660,7 @@ class HostDriverTests(unittest.TestCase):
             with self._enter_profile("syn-orch"):
                 pkg.register(ctx)
 
-        self.assertEqual(len(ctx.platform_handlers), 1)
+        self.assert_factories(ctx, 'syn')
         self.assertEqual(len(ctx.unload_callbacks), 1)
         _, factory = ctx.platform_handlers[0]
         host_unload = ctx.unload_callbacks[0]
@@ -3954,14 +3940,7 @@ class HostDriverTests(unittest.TestCase):
         )
         self._write_gateway_state(served)
         bdir = self._create_board("board-wire-dv")
-        self._insert_running_card(
-            "board-wire-dv",
-            task_id="t_61000001",
-            assignee="syn-assignee",
-            tenant="t-wire-dv",
-            run_id=1,
-            started_at=BASE_TS,
-        )
+        self._claim('board-wire-dv', 't_61000001', 't-wire-dv')
 
         marker = object()
         hplugins.publish_gateway_message_host(marker, lambda **kw: False)

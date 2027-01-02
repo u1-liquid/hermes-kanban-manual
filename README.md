@@ -49,10 +49,11 @@ recalculate readiness for pending, blocked or timed cards.
 
 ## Optional reminders
 
-The watchdog checks running cards on connection and every **10 minutes**.
-After **15 minutes** without new progress, the next eligible scan notifies
-the board's orchestrator. Monitoring follows the card across Gateway restarts,
-regardless of whether work started via Slack, A2A or the CLI.
+The watchdog checks running cards on connection and every **10 minutes**
+while connected. After **15 minutes** without new progress, a card that
+isn't on hold is stale. The next eligible scan requests a check in the
+Gateway session that started or resumed the current manual run. The watchdog
+never changes card state, resumes work or repeats unanswered questions.
 
 **Report progress.** The current owner can call `kanban_progress` with
 `run_id` and `evidence`, or post a comment like this for run `42`:
@@ -65,10 +66,29 @@ The calling agent judges the meaning of the update. The plugin ignores
 ordinary comments and repeated evidence. `kanban_manual_heartbeat` records a
 verified inspection without resetting the timer or renewing a claim.
 
-**Hand off work.** `kanban_handoff` records a handoff but does not send an
-immediate message. The recipient's plugin can send a reminder after 15 minutes.
-The recipient uses `kanban_ack` with the run and handoff IDs to stop reminders.
-Delivery alone does not count as acknowledgement.
+**Hand off work.** Use structured `kanban_handoff` -> card/run inspection ->
+explicit `kanban_ack` as the standard workflow when reporting intermediate,
+decision, problem, or completed work to a named recipient (optional, not
+mandatory at every `kanban_finish`). `kanban_handoff` commits canonical
+report-only evidence in shared board `activity.db` without consuming the
+immediate attempt on the sender. When the recipient's activated Gateway driver
+holds a verified recipient-owned session binding for that task (captured from a
+successful registered `kanban_create` turn matching persisted task facts, with
+no replay overwrite), the recipient's own driver detects the committed item and
+submits an opaque one-use wake (`KMW-HANDOFF/1 ...`) to that verified exact
+session via `ctx.inject_message(..., session_key=...)`. Before releasing any
+bounded untrusted report-only context in `pre_llm_call`, the recipient plugin
+freshly verifies the recipient, raw session key/platform/session generation,
+agent, policy, current run, and exact pending item from `get_handoff` (not
+`kanban_show` alone). The recipient inspects the card and current run alongside
+that report-only evidence and explicitly calls `kanban_ack` with the run and
+`handoff_id` to suppress reminders for that exact item only (up to two
+reminders, 900 s cooldown). Delivery, receipt, and inspection never count as
+acknowledgement or mutate card lifecycle. Handoffs without a verified
+recipient-owned binding — including inherited-only `task.session_id`,
+conflicting/stale proof, or noncreator recipients without an independent
+trusted task-specific binding — remain pending with no wake submission or
+report disclosure.
 
 ### Configure reminders
 
@@ -88,10 +108,38 @@ boards:
     activity_tools: true
 ```
 
-Match the tenant to the cards. For delivery, each receiving profile needs an approved
-`allow_gateway_injection: true` setting and a `self_delivery.origin` pointing
-to a dedicated DM with a prior human message. Test routing and acknowledgement
-on a test board before enabling live reminders.
+Match the tenant to the cards and grant `allow_gateway_injection: true` to
+each participating profile. Reload after policy changes. `kanban_start` and
+`kanban_resume` record the claimant's Gateway session key, ID and platform in the run metadata,
+not the creator's session field. Stale checks never fall back to an observer,
+creator or configured DM. Unbound runs cannot receive them. An expired claim
+still matching the current manual run permits read-only inspection only.
+The watchdog does not renew the lease or issue a heartbeat slot on expiry.
+
+Configured `self_delivery.origin` is not used to bypass missing recipient
+bindings on unbound handoff paths. The orchestrator's
+`self_delivery_unconfigured` status is not a claimant receipt.
+Test on a test board first: Gateway resolves a session key at dispatch, so a
+queued check or wake can reach a replacement session after `/new` or `/reset`
+as an opaque message. The plugin withholds all card and handoff context when
+the raw session ID, key, platform, run, policy, or pending item has changed.
+Shared-board cross-profile immediate handoffs require both profiles to run in a
+multiplexed Gateway sharing board storage with the recipient's platform handler
+activated; split-process deployments where the recipient driver does not hold
+the in-memory binding or share the board storage remain uncovered without
+separate process-boundary support. Ordinary
+progress and replies remain visible in the original conversation. All transports
+use the same existing-session injection path. Offline end-to-end coverage is for
+Slack, not every transport. On request/reply transports an overlapping RPC can
+receive the watchdog turn's reply instead of its own.
+
+An unpublished Gateway injector can defer a check before submission. Once
+called, a false return or exception leaves delivery unknown; the watchdog
+does not retry that uncertain attempt. A true return still needs an exact
+receipt. For stale checks this confirms validation in the owner's turn hook,
+not subsequent agent action. Before upgrading, inspect existing `gateway_injection_unavailable`
+retries: older versions could record an uncertain call as a non-send. The
+plugin does not migrate or reset those records.
 
 ## Development
 

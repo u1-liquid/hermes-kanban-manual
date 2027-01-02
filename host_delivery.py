@@ -6,31 +6,27 @@ Key contracts:
   with no config read and no routing decision so all authority checks run in the sink with
   unified fail-closed classification.
 - Target decision:
-  * stale_card -> target = owner only after revalidation `resolve(board)` maps to owner;
-    any other result (another profile or refused) -> `route_unavailable` (`orchestrator_changed`,
-    detail = resolver reason), proven_non_send=True, zero inject calls. Never uses the stale
-    request's `recipient_id` (the card assignee) as the target.
+  * stale_card -> only the current manual claimant's bound Gateway session.
+    Board configuration must be valid but the observer is not a fallback recipient.
   * h1_reminder -> target = `request.recipient_id`, which must equal owner, else
     `route_unavailable` (`target_not_owner`), proven_non_send=True, zero inject calls.
 - Pre-check order:
   1. `instance_stopped` (read-only engine `_stopped` predicate; no new lock)
   2. `scope_ok()` (1)-(4) with the real `read_runtime_status` reader
-  3. `self_delivery_*` (`unconfigured` / `origin_invalid` / `origin_foreign`)
+  3. H1 only: `self_delivery_*` (`unconfigured` / `origin_invalid` / `origin_foreign`)
   4. `gateway_injection_not_consented` (`ctx._gateway_injection_allowed()`)
   5. `gateway_injection_unavailable` (`ctx.process_role() == "gateway"`)
-  6. revalidation (`orchestrator_changed` / `target_not_owner`)
+  6. revalidate recipient and current claim for stale checks
 - Wire codec v2: canonical stale `EpisodeIdentity.key` or H1 JSON tuple; target-bound
-  `loc` (32 hex) and `receipt` (64 hex); one-line payload `KMW-CHECK/2 ...` (stale appends
-  `orch=<profile> src=<base|override>` from revalidation). Never sends `request.prompt`.
-- Sink: registers self-pending table entry, calls `ctx.inject_message(payload, origin=...)`,
-  handles `False` (`transient_non_send`, `proven_non_send=True`, never `missing_auth_or_config`),
-  exception (`unknown`, `proven_non_send=False`), and `True` (wait up to 240 s for `post_llm_call`
-  receipt, else `unknown`/`local_receipt_timeout`), removing the table entry in `finally`.
+  `loc` (32 hex) and `receipt` (64 hex); never sends `request.prompt`.
+- Sink: registers self-pending table entry, calls `ctx.inject_message` with session key or H1 origin,
+  treats `False` and exceptions as unknown, and on `True` waits up to 240 s for a local
+  receipt (else `unknown`/`local_receipt_timeout`), removing the table entry in `finally`.
 - Local guard (`pre_llm_call`) & receipt observer (`post_llm_call`): exact-line match,
   fresh read-only snapshot + `evaluate_card_with_activity` / H1 replay finding exactly one matching
   `loc`, single-use `<leaf>/receiver.db` insert (900 s expiry), heartbeat inspection slot
-  minted ONLY when card assignee == owner, and acceptance ONLY on a single exact `KMW-RECEIPT/2`
-  line in `assistant_response`.
+  minted ONLY when card assignee == owner. H1 requires an exact `KMW-RECEIPT/2` response;
+  stale checks are receipted on validated inspection in the owner's pre-LLM hook.
 - Target record: logs and buffers per-board `deliveries` records with
   `kind, board, task, run, episode_key | handoff_id+attempt_number, target, source (stale only),
   status, reason` (and optional `detail`), with strictly NO nonce, `loc`, or receipt.
@@ -77,8 +73,7 @@ SESSION_ID_ENV = "HERMES_SESSION_ID"
 _HEX32_RE = re.compile(r"\A[0-9a-f]{32}\Z")
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _STALE_PAYLOAD_RE = re.compile(
-    r"\AKMW-CHECK/2 kind=stale nonce=([0-9a-f]{32}) loc=([0-9a-f]{32}) "
-    r"orch=([a-z0-9][a-z0-9._-]{0,63}) src=(base|override)\Z"
+    r"\AKMW-CHECK/2 kind=stale nonce=([0-9a-f]{32}) loc=([0-9a-f]{32})\Z"
 )
 _H1_PAYLOAD_RE = re.compile(
     r"\AKMW-CHECK/2 kind=h1 nonce=([0-9a-f]{32}) loc=([0-9a-f]{32})\Z"
@@ -115,6 +110,7 @@ class _PendingDelivery:
     loc: str
     expected_receipt: str
     event: threading.Event
+    session: tuple[str, str, str] | None = None
     armed: bool = False
     armed_session_id: str | None = None
     armed_turn_id: str | None = None
@@ -246,10 +242,9 @@ def format_check_payload(
     clean_nonce = _require_hex32(nonce, "nonce")
     clean_loc = _require_hex32(loc, "loc")
     if kind == "stale":
-        clean_orch = _require_target(orch)
-        if src not in ("base", "override"):
-            raise ValueError(f"stale src must be 'base' or 'override', got {src!r}")
-        line = f"{PAYLOAD_PREFIX} kind=stale nonce={clean_nonce} loc={clean_loc} orch={clean_orch} src={src}"
+        if orch is not None or src is not None:
+            raise ValueError('stale payload must not specify an observer')
+        line = f"{PAYLOAD_PREFIX} kind=stale nonce={clean_nonce} loc={clean_loc}"
     elif kind == "h1":
         if orch is not None or src is not None:
             raise ValueError("h1 payload must not carry orch or src")
@@ -268,14 +263,8 @@ def parse_check_payload(line: Any) -> ParsedCheckPayload | None:
 
     m_stale = _STALE_PAYLOAD_RE.fullmatch(line)
     if m_stale is not None:
-        nonce, loc, raw_orch, src = m_stale.groups()
-        norm_orch = host_policy._validate_profile_id(raw_orch)
-        if norm_orch is None or norm_orch != raw_orch:
-            return None
-        expected = format_check_payload(kind="stale", nonce=nonce, loc=loc, orch=norm_orch, src=src)
-        if expected != line:
-            return None
-        return ParsedCheckPayload(kind="stale", nonce=nonce, loc=loc, orch=norm_orch, src=src)
+        nonce, loc = m_stale.groups()
+        return ParsedCheckPayload(kind="stale", nonce=nonce, loc=loc)
 
     m_h1 = _H1_PAYLOAD_RE.fullmatch(line)
     if m_h1 is not None:
@@ -387,6 +376,93 @@ def _validate_self_delivery_runtime(
     return (cfg, None, None)
 
 
+def persist_h1_producer_outcome(
+    request: watchdog.DeliveryRequest,
+    outcome: watchdog.DeliveryOutcome,
+    *,
+    now_ts: int | float | None,
+    open_board_store: Callable[..., host_store.BoardStore],
+    held_activity_accessor: Callable[[str], handoff.SQLiteHandoffStore | None] | None = None,
+) -> None:
+    """Persist attempt-bound H1 delivery outcome to activity.db before returning."""
+    if (
+        request.kind != "h1_reminder"
+        or not isinstance(request.handoff_id, str)
+        or not request.handoff_id
+        or type(request.attempt_id) is not int
+        or request.attempt_id <= 0
+        or type(request.attempt_number) is not int
+        or request.attempt_number <= 0
+        or not isinstance(request.tenant, str)
+        or not request.tenant
+    ):
+        return
+    if (
+        outcome.status == "accepted"
+        and not outcome.malformed_receipt
+        and type(outcome.send_nonce) is str
+        and outcome.send_nonce == request.send_nonce
+        and type(outcome.receipt_id) is str
+        and bool(outcome.receipt_id.strip())
+    ):
+        persisted_outcome = "delivered_unacked"
+        proven_non_send = False
+    elif (
+        outcome.status in ("route_unavailable", "transient_non_send", "missing_auth_or_config")
+        and outcome.proven_non_send is True
+    ):
+        persisted_outcome = "failed"
+        proven_non_send = True
+    else:
+        persisted_outcome = "unknown"
+        proven_non_send = False
+
+    if now_ts is None:
+        return
+    held_act = (
+        held_activity_accessor(request.board_identity)
+        if held_activity_accessor is not None
+        else None
+    )
+    temp_store: host_store.BoardStore | None = None
+    activity_store = held_act
+    try:
+        if activity_store is None:
+            try:
+                temp_store = open_board_store(
+                    request.board_identity,
+                    open_ledger=False,
+                    open_activity=True,
+                    open_receiver=False,
+                )
+                activity_store = temp_store.activity_store
+            except Exception:
+                return
+        if activity_store is None:
+            return
+        persist_fn = getattr(activity_store, "record_producer_attempt_outcome", None)
+        if not callable(persist_fn):
+            return
+        persist_fn(
+            board_id=request.board_identity,
+            tenant_id=request.tenant,
+            task_id=request.task_id,
+            manual_run_id=request.run_id,
+            handoff_id=request.handoff_id,
+            attempt_id=request.attempt_id,
+            attempt_number=request.attempt_number,
+            outcome=persisted_outcome,
+            proven_non_send=proven_non_send,
+            recorded_at=int(now_ts),
+            detail=(outcome.reason or outcome.status)[: handoff.MAX_SUMMARY_LEN],
+        )
+    except Exception:
+        return
+    finally:
+        if temp_store is not None:
+            temp_store.close()
+
+
 # ── Per-instance in-process delivery controller ───────────────────────────────
 
 
@@ -422,6 +498,7 @@ class HostDelivery:
 
         self._scope = scope
         self._self_delivery = self_delivery
+        self._adapters: dict[str, Any] | None = None
         self._orchestrator_resolver = (
             host_policy.build_root_orchestrator_resolver()
             if orchestrator_resolver is None
@@ -637,6 +714,37 @@ class HostDelivery:
             authority_verified=True,
         )
 
+    def _claim_session(self, board, tenant, task, run, owner, *, expected_expiry=None):
+        from gateway.session import parse_session_key
+        from session_keys import profile_from_session_key
+
+        if tenant is None or self._orchestrator_resolver.resolve(board).status != 'mapped':
+            return None
+        with host_board.open_readonly_board_connection(board) as conn:
+            row = conn.execute(
+                "SELECT r.metadata, r.claim_expires FROM tasks t JOIN task_runs r ON r.id=t.current_run_id "
+                "WHERE t.id=? AND r.task_id=t.id AND r.id=? AND t.tenant=? "
+                "AND t.assignee=? AND r.profile=t.assignee AND t.claim_lock=? AND r.claim_lock=t.claim_lock "
+                "AND t.status='running' AND r.status='running' AND r.ended_at IS NULL "
+                "AND t.worker_pid IS NULL AND r.worker_pid IS NULL "
+                "AND typeof(t.claim_expires)='integer' AND t.claim_expires=r.claim_expires "
+                "AND r.claim_expires>r.started_at AND r.started_at>0",
+                (task, run, tenant, owner, 'manual:' + owner),
+            ).fetchone()
+        if not row or not row[0] or (expected_expiry is not None and row[1] != expected_expiry):
+            return None
+        try:
+            metadata = json.loads(row[0])
+        except (TypeError, ValueError):
+            return None
+        binding = metadata.get('manual_session') if isinstance(metadata, dict) else None
+        if (isinstance(binding, list) and len(binding) == 3
+                and all(type(v) is str and v and v == v.strip() and v.isprintable() for v in binding)
+                and profile_from_session_key(binding[0]) == owner
+                and (parse_session_key(binding[0]) or {}).get('platform') == binding[2]):
+            return tuple(binding)
+        return None
+
     # ── Delivery sink ───────────────────────────────────────────────────────
 
     def deliver(self, request: watchdog.DeliveryRequest) -> watchdog.DeliveryOutcome:
@@ -656,9 +764,10 @@ class HostDelivery:
             source: str | None = None,
             detail: str | None = None,
             persist_outcome: bool = True,
+            transient: bool = False,
         ) -> watchdog.DeliveryOutcome:
             out = watchdog.DeliveryOutcome(
-                status="route_unavailable",
+                status="transient_non_send" if transient else "route_unavailable",
                 proven_non_send=True,
                 reason=reason,
                 live_receipt=False,
@@ -694,7 +803,7 @@ class HostDelivery:
             self._self_delivery,
             owner=owner,
         )
-        if sd_err is not None or sd_cfg is None:
+        if request.kind == 'h1_reminder' and (sd_err is not None or sd_cfg is None):
             return _refuse(sd_err or "self_delivery_unconfigured", target=owner, detail=sd_detail)
 
         # Pre-check 4: gateway_injection_not_consented (owner home via ctx._gateway_injection_allowed).
@@ -739,35 +848,29 @@ class HostDelivery:
         canonical: str
         card_assignee: str | None = None
 
+        session = None
         if request.kind == "stale_card":
+            if request.recipient_id != owner:
+                return _refuse('target_not_owner', target=request.recipient_id)
+            policy = self._load_policy().policy
+            if not policy or card_predicate.ApprovedBoardScope(request.board_identity, request.tenant) not in policy.approved_scopes():
+                return _refuse('unapproved_board_or_tenant', target=owner)
             try:
-                reval = self._orchestrator_resolver.resolve(request.board_identity)
-            except Exception as exc:
-                return _refuse(
-                    "orchestrator_changed",
-                    target=owner,
-                    detail=f"resolver_error:{type(exc).__name__}",
-                )
-            if (
-                reval is None
-                or getattr(reval, "status", None) != "mapped"
-                or getattr(reval, "profile", None) != owner
-                or getattr(reval, "source", None) not in ("base", "override")
-            ):
-                reval_reason = (
-                    getattr(reval, "reason", None)
-                    if getattr(reval, "status", None) != "mapped"
-                    else f"mapped_to:{getattr(reval, 'profile', None)}"
-                )
-                return _refuse(
-                    "orchestrator_changed",
-                    target=owner,
-                    detail=reval_reason or "orchestrator_changed",
-                )
-            # Stale target is ALWAYS `owner`, NEVER request.recipient_id (the card assignee).
+                session = self._claim_session(request.board_identity, request.tenant, request.task_id, request.run_id, owner)
+            except (sqlite3.OperationalError, host_board.HostBoardError) as exc:
+                error = exc
+                if isinstance(exc, host_board.HostBoardError):
+                    if exc.code != 'snapshot_unavailable':
+                        raise
+                    error = exc.__cause__
+                # Extended SQLite codes keep the primary result in the low byte.
+                if (not isinstance(error, sqlite3.OperationalError)
+                        or getattr(error, 'sqlite_errorcode', 0) & 0xff not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
+                    raise
+                return _refuse('claim_session_busy', target=owner, transient=True)
+            if session is None:
+                return _refuse('claim_session_unavailable', target=owner)
             target = owner
-            orch = owner
-            src = reval.source
             payload_kind = "stale"
             card_assignee = request.recipient_id
             try:
@@ -811,9 +914,19 @@ class HostDelivery:
         except ValueError as exc:
             return _refuse("invalid_wire_payload", target=target, source=src, detail=str(exc))
 
+        platform = session[2] if session is not None else sd_cfg.platform
+        if (self._adapters is not None
+                and not getattr(self._adapters.get(platform), 'is_connected', False)):
+            return _refuse('gateway_injection_unavailable', target=target, source=src, transient=True)
         inject_fn = getattr(self._scope.ctx, "inject_message", None)
         if not callable(inject_fn):
             return _refuse("gateway_injection_unavailable", target=target, source=src, detail="inject_message_missing")
+
+        # Only a pre-call absence proves we did not submit. The host also maps
+        # scheduler exceptions to False, even when submission is uncertain.
+        manager = getattr(self._scope.ctx, "_manager", None)
+        if getattr(manager, "has_gateway_message_injector", None) is False:
+            return _refuse("gateway_injection_unavailable", target=target, source=src, transient=True)
 
         pending = _PendingDelivery(
             nonce=nonce,
@@ -834,6 +947,7 @@ class HostDelivery:
             loc=loc,
             expected_receipt=expected_receipt,
             event=threading.Event(),
+            session=session,
         )
 
         # Step 1: register in this instance's self-pending table.
@@ -844,9 +958,12 @@ class HostDelivery:
 
         outcome: watchdog.DeliveryOutcome
         try:
-            # Step 2: invoke ctx.inject_message(payload, origin=<self_delivery.origin>). Never sends request.prompt.
+            # Send only the opaque locator. Resolve the card inside the bound turn.
             try:
-                injected = inject_fn(payload, origin=dict(sd_cfg.origin))
+                if session is not None:
+                    injected = inject_fn(payload, session_key=session[0])
+                else:
+                    injected = inject_fn(payload, origin=dict(sd_cfg.origin))
             except Exception as exc:
                 outcome = watchdog.DeliveryOutcome(
                     status="unknown",
@@ -857,9 +974,9 @@ class HostDelivery:
             else:
                 if injected is False:
                     outcome = watchdog.DeliveryOutcome(
-                        status="transient_non_send",
-                        proven_non_send=True,
-                        reason="gateway_injection_unavailable",
+                        status="unknown",
+                        proven_non_send=False,
+                        reason="inject_returned_false",
                         live_receipt=False,
                     )
                 elif injected is True:
@@ -906,83 +1023,13 @@ class HostDelivery:
         outcome: watchdog.DeliveryOutcome,
     ) -> None:
         """Persist attempt-bound H1 delivery outcome to activity.db before returning."""
-        if (
-            request.kind != "h1_reminder"
-            or not isinstance(request.handoff_id, str)
-            or not request.handoff_id
-            or type(request.attempt_id) is not int
-            or request.attempt_id <= 0
-            or type(request.attempt_number) is not int
-            or request.attempt_number <= 0
-            or not isinstance(request.tenant, str)
-            or not request.tenant
-        ):
-            return
-        if (
-            outcome.status == "accepted"
-            and not outcome.malformed_receipt
-            and type(outcome.send_nonce) is str
-            and outcome.send_nonce == request.send_nonce
-            and type(outcome.receipt_id) is str
-            and bool(outcome.receipt_id.strip())
-        ):
-            persisted_outcome = "delivered_unacked"
-            proven_non_send = False
-        elif (
-            outcome.status in ("route_unavailable", "transient_non_send", "missing_auth_or_config")
-            and outcome.proven_non_send is True
-        ):
-            persisted_outcome = "failed"
-            proven_non_send = True
-        else:
-            persisted_outcome = "unknown"
-            proven_non_send = False
-
-        now_ts = self._safe_now()
-        if now_ts is None:
-            return
-        held_act = (
-            self._held_activity_accessor(request.board_identity)
-            if self._held_activity_accessor is not None
-            else None
+        persist_h1_producer_outcome(
+            request,
+            outcome,
+            now_ts=self._safe_now(),
+            open_board_store=self._open_board_store,
+            held_activity_accessor=self._held_activity_accessor,
         )
-        temp_store: host_store.BoardStore | None = None
-        activity_store = held_act
-        try:
-            if activity_store is None:
-                try:
-                    temp_store = self._open_board_store(
-                        request.board_identity,
-                        open_ledger=False,
-                        open_activity=True,
-                        open_receiver=False,
-                    )
-                    activity_store = temp_store.activity_store
-                except Exception:
-                    return
-            if activity_store is None:
-                return
-            persist_fn = getattr(activity_store, "record_producer_attempt_outcome", None)
-            if not callable(persist_fn):
-                return
-            persist_fn(
-                board_id=request.board_identity,
-                tenant_id=request.tenant,
-                task_id=request.task_id,
-                manual_run_id=request.run_id,
-                handoff_id=request.handoff_id,
-                attempt_id=request.attempt_id,
-                attempt_number=request.attempt_number,
-                outcome=persisted_outcome,
-                proven_non_send=proven_non_send,
-                recorded_at=int(now_ts),
-                detail=(outcome.reason or outcome.status)[: handoff.MAX_SUMMARY_LEN],
-            )
-        except Exception:
-            return
-        finally:
-            if temp_store is not None:
-                temp_store.close()
 
     # ── Local guard (pre_llm_call) ──────────────────────────────────────────
 
@@ -1046,13 +1093,7 @@ class HostDelivery:
         activity_store: handoff.SQLiteHandoffStore | None,
         now_ts: float,
     ) -> tuple[card_predicate.CardSnapshot, card_predicate.CardDecision] | None:
-        reval = self._orchestrator_resolver.resolve(board)
-        if (
-            reval is None
-            or getattr(reval, "status", None) != "mapped"
-            or getattr(reval, "profile", None) != owner
-            or getattr(reval, "source", None) != parsed.src
-        ):
+        if activity_store is None:
             return None
 
         h1_runtimes: tuple[watchdog.OfflineH1Runtime, ...] = ()
@@ -1174,16 +1215,15 @@ class HostDelivery:
             return None
         return matches[0]
 
-    def _mint_heartbeat_slot_if_assignee(
+    def _prepare_heartbeat_inspection(
         self,
         *,
         owner: str,
         board: str,
         snap: card_predicate.CardSnapshot,
         dec: card_predicate.CardDecision,
-        now_ts: float,
-    ) -> None:
-        """Mint heartbeat inspection slot ONLY when card assignee == owner."""
+    ) -> tuple[tuple[str, str, str, str, str, int], handoff.SyntheticInspection] | None:
+        """Read the assignee's inspection without granting a heartbeat slot."""
         if dec.episode is None or dec.episode.owner != owner:
             return
         tenant = snap.task.tenant
@@ -1230,11 +1270,7 @@ class HostDelivery:
             return
 
         slot_key = (owner, clean_sess_id, board, tenant, dec.episode.task_id, dec.episode.run_id)
-        with self._lock:
-            self._inspection_slots[slot_key] = _InspectionSlot(
-                inspection=inspection,
-                expires_at=now_ts + HEARTBEAT_INSPECTION_TTL_SECONDS,
-            )
+        return slot_key, inspection
 
     def consume_heartbeat_inspection(
         self,
@@ -1264,7 +1300,7 @@ class HostDelivery:
             slot = self._inspection_slots.pop(slot_key, None)
         if slot is None:
             return None
-        if now_ts > slot.expires_at:
+        if now_ts >= slot.expires_at:
             return None
         return slot.inspection
 
@@ -1315,10 +1351,10 @@ class HostDelivery:
 
             # Condition 2: platform == origin.platform.
             sd_cfg, sd_err, _ = _validate_self_delivery_runtime(self._self_delivery, owner=owner)
-            if sd_err is not None or sd_cfg is None:
+            if parsed.kind == 'h1' and (sd_err is not None or sd_cfg is None):
                 logger.warning("local_guard refused: reason=%s", sd_err or "self_delivery_unconfigured")
                 return None
-            if (
+            if parsed.kind == 'h1' and (
                 type(platform) is not str
                 or not platform.strip()
                 or platform.strip().lower() != sd_cfg.platform.strip().lower()
@@ -1361,9 +1397,13 @@ class HostDelivery:
             ):
                 logger.warning("local_guard refused: reason=loc_mismatch")
                 return None
-            if parsed.kind == "stale" and (parsed.orch != owner or parsed.src != pending.src):
-                logger.warning("local_guard refused: reason=stale_meta_mismatch")
-                return None
+            if parsed.kind == 'stale':
+                ctx = _gateway_session_context
+                bound = (ctx.bound_session_key(), ctx.bound_session_env(SESSION_ID_ENV),
+                         ctx.bound_session_env('HERMES_SESSION_PLATFORM'))
+                if (self._is_stopped() or pending.session != bound or session_id != bound[1]
+                        or platform != bound[2] or self._scope.ctx._gateway_injection_allowed() is not True):
+                    return None
 
             # Condition 6: fresh read-only snapshot + activity evaluation -> exactly one matching loc.
             now_ts = self._safe_now()
@@ -1416,6 +1456,11 @@ class HostDelivery:
                         return None
                     m_snap, m_dec = matched_stale
                     assert m_dec.episode is not None
+                    expiry = m_snap.task.claim_expires_at
+                    if (type(expiry) is not int or self._claim_session(
+                            pending.board, pending.tenant, pending.task_id, pending.run_id,
+                            owner, expected_expiry=expiry) != bound):
+                        return None
                     safe_prompt = watchdog.build_safe_watchdog_prompt(
                         board_identity=m_dec.episode.board_identity,
                         task_id=m_dec.episode.task_id,
@@ -1460,26 +1505,56 @@ class HostDelivery:
                 logger.warning("local_guard refused: reason=%s", rec_reason)
                 return None
 
+            prepared = None
+            if matched_stale is not None:
+                now_ts = self._safe_now()
+                if now_ts is None:
+                    logger.warning("local_guard refused: reason=invalid_clock")
+                    return None
+                if expiry > now_ts:
+                    prepared = self._prepare_heartbeat_inspection(
+                        owner=owner, board=pending.board, snap=matched_stale[0], dec=matched_stale[1],
+                    )
+
             # Arm (session_id, turn_id) -> nonce atomically.
             with self._lock:
                 cur_pending = self._pending.get(parsed.nonce)
                 if cur_pending is not pending or cur_pending.armed:
                     logger.warning("local_guard refused: reason=arm_race_lost")
                     return None
+                if matched_stale is not None:
+                    # Even a failed inspection may have waited on SQLite past expiry.
+                    final_now = self._safe_now()
+                    if final_now is None:
+                        logger.warning("local_guard refused: reason=invalid_clock")
+                        return None
+                    if expiry <= max(now_ts, final_now):
+                        safe_prompt = (
+                            f'Manual Kanban watchdog check for board={pending.board} '
+                            f'task_id={pending.task_id} run_id={pending.run_id} assignee={owner}.\n'
+                            'Read-only: this claim expired. Inspect the card and current run only. '
+                            'Do not continue, renew, reclaim, reassign, dispatch or change anything.'
+                        )
+                    elif prepared is not None:
+                        slot_key, inspection = prepared
+                        self._inspection_slots[slot_key] = _InspectionSlot(
+                            inspection=inspection,
+                            expires_at=min(expiry, final_now + HEARTBEAT_INSPECTION_TTL_SECONDS),
+                        )
                 cur_pending.armed = True
                 cur_pending.armed_session_id = clean_sid
                 cur_pending.armed_turn_id = clean_tid
                 self._armed_turns[(clean_sid, clean_tid)] = parsed.nonce
 
-            # Mint heartbeat inspection slot ONLY for stale checks when card assignee == owner.
-            if parsed.kind == "stale" and matched_stale is not None:
-                self._mint_heartbeat_slot_if_assignee(
-                    owner=owner,
-                    board=pending.board,
-                    snap=matched_stale[0],
-                    dec=matched_stale[1],
-                    now_ts=now_ts,
-                )
+                if parsed.kind == "stale" and matched_stale is not None:
+                    # The hook has inspected the current episode. This is a local
+                    # delivery receipt, not evidence of subsequent model actions.
+                    pending.outcome = watchdog.DeliveryOutcome(
+                        status='accepted', receipt_id=pending.expected_receipt,
+                        send_nonce=pending.nonce, live_receipt=True, reason='owner_turn',
+                    )
+                    pending.event.set()
+                    return {'context': safe_prompt}
 
             receipt = compute_receipt(
                 canonical=pending.canonical,

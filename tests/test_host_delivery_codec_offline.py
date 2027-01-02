@@ -1,7 +1,7 @@
 """Offline unit detectors for host_delivery wire codec v2 and redaction identity.
 
 Covers:
-- Wire codec v2: target-bound loc/receipt, one-line payload, stale orch=/src=.
+- Wire codec v2: target-bound loc/receipt, one-line payload without observer fields.
 - Strict exact-line guard match and post_llm_call receipt line verification.
 - Redaction invariant: redact_for_egress(x) == x and _KEY_KEYWORD_RE non-match.
 """
@@ -116,11 +116,11 @@ class HostDeliveryCodecV2OfflineTests(unittest.TestCase):
         loc = "11223344556677889900aabbccddeeff"
 
         stale_base = hd.format_check_payload(
-            kind="stale", nonce=nonce, loc=loc, orch="orch", src="base"
+            kind="stale", nonce=nonce, loc=loc
         )
         self.assertEqual(
             stale_base,
-            f"KMW-CHECK/2 kind=stale nonce={nonce} loc={loc} orch=orch src=base",
+            f"KMW-CHECK/2 kind=stale nonce={nonce} loc={loc}",
         )
         self.assertNotIn("\n", stale_base)
         self.assertNotIn("\r", stale_base)
@@ -131,21 +131,12 @@ class HostDeliveryCodecV2OfflineTests(unittest.TestCase):
         self.assertEqual(parsed_stale.kind, "stale")
         self.assertEqual(parsed_stale.nonce, nonce)
         self.assertEqual(parsed_stale.loc, loc)
-        self.assertEqual(parsed_stale.orch, "orch")
-        self.assertEqual(parsed_stale.src, "base")
-
-        stale_override = hd.format_check_payload(
-            kind="stale", nonce=nonce, loc=loc, orch="default", src="override"
-        )
-        self.assertEqual(
-            stale_override,
-            f"KMW-CHECK/2 kind=stale nonce={nonce} loc={loc} orch=default src=override",
-        )
-        parsed_ov = hd.parse_check_payload(stale_override)
-        self.assertIsNotNone(parsed_ov)
-        assert parsed_ov is not None
-        self.assertEqual(parsed_ov.orch, "default")
-        self.assertEqual(parsed_ov.src, "override")
+        self.assertIsNone(parsed_stale.orch)
+        self.assertIsNone(parsed_stale.src)
+        for orch, src in (("default", "override"), ("orch", "base")):
+            with self.assertRaises(ValueError):
+                hd.format_check_payload(kind="stale", nonce=nonce, loc=loc, orch=orch, src=src)
+            self.assertIsNone(hd.parse_check_payload(f"{stale_base} orch={orch} src={src}"))
 
         h1_line = hd.format_check_payload(kind="h1", nonce=nonce, loc=loc)
         self.assertEqual(h1_line, f"KMW-CHECK/2 kind=h1 nonce={nonce} loc={loc}")
@@ -160,14 +151,14 @@ class HostDeliveryCodecV2OfflineTests(unittest.TestCase):
         self.assertIsNone(parsed_h1.orch)
         self.assertIsNone(parsed_h1.src)
 
-        # Strict exact-line rejections: framing, whitespace, extra fields, missing orch/src, bad hex, custom.
+        # Strict exact-line rejections: framing, whitespace, extra fields, bad hex, custom.
         bad_lines = [
             f" {stale_base}",
             f"{stale_base} ",
             f"{stale_base}\n",
             f"[prefix] {stale_base}",
             f"{stale_base} extra=1",
-            f"KMW-CHECK/2 kind=stale nonce={nonce} loc={loc}",  # missing orch/src
+            f"KMW-CHECK/2 kind=stale nonce={nonce}",
             f"KMW-CHECK/2 kind=stale nonce={nonce} loc={loc} orch=orch src=unknown",
             f"KMW-CHECK/2 kind=stale nonce={nonce} loc={loc} orch=custom src=base",
             f"KMW-CHECK/2 kind=h1 nonce={nonce} loc={loc} orch=orch src=base",
@@ -273,8 +264,7 @@ class HostDeliveryCodecV2OfflineTests(unittest.TestCase):
             )
 
         samples = [
-            hd.format_check_payload(kind="stale", nonce=nonce, loc=loc_s, orch="orch", src="base"),
-            hd.format_check_payload(kind="stale", nonce=nonce, loc=loc_s, orch="default", src="override"),
+            hd.format_check_payload(kind="stale", nonce=nonce, loc=loc_s),
             hd.format_check_payload(kind="h1", nonce=nonce, loc=loc_h1),
             hd.format_receipt_line(rcpt_s),
             hd.format_receipt_line(rcpt_h1),

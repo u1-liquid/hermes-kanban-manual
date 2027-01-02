@@ -5441,7 +5441,7 @@ class ActivityOfflineTests(unittest.TestCase):
             )
             for hd_case, allow_inj, behavior, expect_retry, expect_status, expect_reason in (
                 ("refuse_consent", False, "false", True, "failed", "reminder_admitted"),
-                ("transient_false", True, "false", True, "failed", "reminder_admitted"),
+                ("transient_false", True, "false", False, "unknown", "unresolved_unknown"),
                 ("inject_exception", True, "raise", False, "unknown", "unresolved_unknown"),
             ):
                 with self.subTest(host_delivery_producer=hd_case):
@@ -6858,7 +6858,7 @@ class ActivityOfflineTests(unittest.TestCase):
     def test_w7_02_host_delivery_explicit_false_vs_none_and_malformed_non_bools(
         self,
     ) -> None:
-        """W7-A: host_delivery.py only explicit False qualifies as proven_non_send; None and malformed non-bools are ambiguous unknown across crash & reopen."""
+        """W7-A: False, None and malformed injection returns remain unknown across crash and reopen."""
         import handoff
         import watchdog
 
@@ -6896,7 +6896,7 @@ class ActivityOfflineTests(unittest.TestCase):
             )
 
             cases: tuple[tuple[str, object, str, bool, str, bool, str], ...] = (
-                ("explicit_false", False, "transient_non_send", True, "failed", True, "reminder_admitted"),
+                ("explicit_false", False, "unknown", False, "unknown", False, "unresolved_unknown"),
                 ("return_none", None, "unknown", False, "unknown", False, "unresolved_unknown"),
                 ("return_zero_int", 0, "unknown", False, "unknown", False, "unresolved_unknown"),
                 ("return_one_int", 1, "unknown", False, "unknown", False, "unresolved_unknown"),
@@ -6985,7 +6985,7 @@ class ActivityOfflineTests(unittest.TestCase):
                     self.assertEqual(store1.list_attempts(hid)[0].status, "in_flight")
                     store1.close()
 
-                    # Fresh reader across reopen: verify explicit negative 899/900 on False and permanent hold on non-bools.
+                    # After reopen, the cooldown boundary must not release an unknown attempt.
                     store2 = self._open_store(db_path)
                     svc2 = handoff.OfflineHandoffService(store2, clock)
                     clock.advance(handoff.REMINDER_COOLDOWN_SECONDS - 1)  # +899s

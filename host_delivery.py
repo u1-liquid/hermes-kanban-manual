@@ -376,6 +376,93 @@ def _validate_self_delivery_runtime(
     return (cfg, None, None)
 
 
+def persist_h1_producer_outcome(
+    request: watchdog.DeliveryRequest,
+    outcome: watchdog.DeliveryOutcome,
+    *,
+    now_ts: int | float | None,
+    open_board_store: Callable[..., host_store.BoardStore],
+    held_activity_accessor: Callable[[str], handoff.SQLiteHandoffStore | None] | None = None,
+) -> None:
+    """Persist attempt-bound H1 delivery outcome to activity.db before returning."""
+    if (
+        request.kind != "h1_reminder"
+        or not isinstance(request.handoff_id, str)
+        or not request.handoff_id
+        or type(request.attempt_id) is not int
+        or request.attempt_id <= 0
+        or type(request.attempt_number) is not int
+        or request.attempt_number <= 0
+        or not isinstance(request.tenant, str)
+        or not request.tenant
+    ):
+        return
+    if (
+        outcome.status == "accepted"
+        and not outcome.malformed_receipt
+        and type(outcome.send_nonce) is str
+        and outcome.send_nonce == request.send_nonce
+        and type(outcome.receipt_id) is str
+        and bool(outcome.receipt_id.strip())
+    ):
+        persisted_outcome = "delivered_unacked"
+        proven_non_send = False
+    elif (
+        outcome.status in ("route_unavailable", "transient_non_send", "missing_auth_or_config")
+        and outcome.proven_non_send is True
+    ):
+        persisted_outcome = "failed"
+        proven_non_send = True
+    else:
+        persisted_outcome = "unknown"
+        proven_non_send = False
+
+    if now_ts is None:
+        return
+    held_act = (
+        held_activity_accessor(request.board_identity)
+        if held_activity_accessor is not None
+        else None
+    )
+    temp_store: host_store.BoardStore | None = None
+    activity_store = held_act
+    try:
+        if activity_store is None:
+            try:
+                temp_store = open_board_store(
+                    request.board_identity,
+                    open_ledger=False,
+                    open_activity=True,
+                    open_receiver=False,
+                )
+                activity_store = temp_store.activity_store
+            except Exception:
+                return
+        if activity_store is None:
+            return
+        persist_fn = getattr(activity_store, "record_producer_attempt_outcome", None)
+        if not callable(persist_fn):
+            return
+        persist_fn(
+            board_id=request.board_identity,
+            tenant_id=request.tenant,
+            task_id=request.task_id,
+            manual_run_id=request.run_id,
+            handoff_id=request.handoff_id,
+            attempt_id=request.attempt_id,
+            attempt_number=request.attempt_number,
+            outcome=persisted_outcome,
+            proven_non_send=proven_non_send,
+            recorded_at=int(now_ts),
+            detail=(outcome.reason or outcome.status)[: handoff.MAX_SUMMARY_LEN],
+        )
+    except Exception:
+        return
+    finally:
+        if temp_store is not None:
+            temp_store.close()
+
+
 # ── Per-instance in-process delivery controller ───────────────────────────────
 
 
@@ -936,83 +1023,13 @@ class HostDelivery:
         outcome: watchdog.DeliveryOutcome,
     ) -> None:
         """Persist attempt-bound H1 delivery outcome to activity.db before returning."""
-        if (
-            request.kind != "h1_reminder"
-            or not isinstance(request.handoff_id, str)
-            or not request.handoff_id
-            or type(request.attempt_id) is not int
-            or request.attempt_id <= 0
-            or type(request.attempt_number) is not int
-            or request.attempt_number <= 0
-            or not isinstance(request.tenant, str)
-            or not request.tenant
-        ):
-            return
-        if (
-            outcome.status == "accepted"
-            and not outcome.malformed_receipt
-            and type(outcome.send_nonce) is str
-            and outcome.send_nonce == request.send_nonce
-            and type(outcome.receipt_id) is str
-            and bool(outcome.receipt_id.strip())
-        ):
-            persisted_outcome = "delivered_unacked"
-            proven_non_send = False
-        elif (
-            outcome.status in ("route_unavailable", "transient_non_send", "missing_auth_or_config")
-            and outcome.proven_non_send is True
-        ):
-            persisted_outcome = "failed"
-            proven_non_send = True
-        else:
-            persisted_outcome = "unknown"
-            proven_non_send = False
-
-        now_ts = self._safe_now()
-        if now_ts is None:
-            return
-        held_act = (
-            self._held_activity_accessor(request.board_identity)
-            if self._held_activity_accessor is not None
-            else None
+        persist_h1_producer_outcome(
+            request,
+            outcome,
+            now_ts=self._safe_now(),
+            open_board_store=self._open_board_store,
+            held_activity_accessor=self._held_activity_accessor,
         )
-        temp_store: host_store.BoardStore | None = None
-        activity_store = held_act
-        try:
-            if activity_store is None:
-                try:
-                    temp_store = self._open_board_store(
-                        request.board_identity,
-                        open_ledger=False,
-                        open_activity=True,
-                        open_receiver=False,
-                    )
-                    activity_store = temp_store.activity_store
-                except Exception:
-                    return
-            if activity_store is None:
-                return
-            persist_fn = getattr(activity_store, "record_producer_attempt_outcome", None)
-            if not callable(persist_fn):
-                return
-            persist_fn(
-                board_id=request.board_identity,
-                tenant_id=request.tenant,
-                task_id=request.task_id,
-                manual_run_id=request.run_id,
-                handoff_id=request.handoff_id,
-                attempt_id=request.attempt_id,
-                attempt_number=request.attempt_number,
-                outcome=persisted_outcome,
-                proven_non_send=proven_non_send,
-                recorded_at=int(now_ts),
-                detail=(outcome.reason or outcome.status)[: handoff.MAX_SUMMARY_LEN],
-            )
-        except Exception:
-            return
-        finally:
-            if temp_store is not None:
-                temp_store.close()
 
     # ── Local guard (pre_llm_call) ──────────────────────────────────────────
 

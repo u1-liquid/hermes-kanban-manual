@@ -1495,14 +1495,22 @@ class OfflineHandoffService:
         clock: SyntheticClock,
         *,
         reminder_recipient: str | None = None,
+        allow_immediate: Callable[[ReplayedHandoff], bool] | None = None,
+        recipient_eligibility: Callable[[ReplayedHandoff], str | None] | None = None,
     ) -> None:
         if reminder_recipient is not None:
             reminder_recipient = _validate_principal_token(
                 reminder_recipient, "reminder_recipient"
             )
+        if allow_immediate is not None and not callable(allow_immediate):
+            raise TypeError("allow_immediate must be callable or None")
+        if recipient_eligibility is not None and not callable(recipient_eligibility):
+            raise TypeError("recipient_eligibility must be callable or None")
         self._store = store
         self._clock = clock
         self._reminder_recipient = reminder_recipient
+        self._allow_immediate = allow_immediate
+        self._recipient_eligibility = recipient_eligibility
         self._local = threading.local()
         self._issued_inspections: dict[
             int,
@@ -1943,6 +1951,9 @@ class OfflineHandoffService:
         ctx_run_id: int,
         now: int,
         immediate_route_unavailable: bool = False,
+        allow_immediate: bool = True,
+        commit_attempt: bool = True,
+        recipient_ineligible_reason: str | None = None,
     ) -> NotificationEligibility:
         if handoff.acked:
             in_flight_rows = cur.execute(
@@ -2025,6 +2036,17 @@ class OfflineHandoffService:
                 attempt_kind=None,
                 admitted_at=None,
                 reason="recipient_ineligible",
+            )
+
+        if not commit_attempt:
+            return NotificationEligibility(
+                eligible=True,
+                admitted=False,
+                attempt_id=None,
+                attempt_number=None,
+                attempt_kind=None,
+                admitted_at=None,
+                reason="deferred_to_recipient",
             )
 
         attempts = cur.execute(
@@ -2121,7 +2143,14 @@ class OfflineHandoffService:
                     reason="unresolved_unknown",
                 )
 
-        if len(attempts) >= MAX_TOTAL_ATTEMPTS:
+        next_number = len(attempts) + 1
+        kind = "immediate" if (next_number == 1 and allow_immediate) else "reminder"
+        reminder_count = sum(
+            1 for att in attempts if att["attempt_kind"] == "reminder"
+        )
+        if len(attempts) >= MAX_TOTAL_ATTEMPTS or (
+            kind == "reminder" and reminder_count >= MAX_REMINDERS
+        ):
             return NotificationEligibility(
                 eligible=False,
                 admitted=False,
@@ -2144,9 +2173,27 @@ class OfflineHandoffService:
                     admitted_at=None,
                     reason="cooldown",
                 )
-
-        next_number = len(attempts) + 1
-        kind = "immediate" if next_number == 1 else "reminder"
+        if recipient_ineligible_reason is not None:
+            return NotificationEligibility(
+                eligible=False,
+                admitted=False,
+                attempt_id=None,
+                attempt_number=None,
+                attempt_kind=None,
+                admitted_at=None,
+                reason=recipient_ineligible_reason,
+            )
+        if not attempts and not allow_immediate:
+            if now - handoff.created_at < REMINDER_COOLDOWN_SECONDS:
+                return NotificationEligibility(
+                    eligible=False,
+                    admitted=False,
+                    attempt_id=None,
+                    attempt_number=None,
+                    attempt_kind=None,
+                    admitted_at=None,
+                    reason="cooldown",
+                )
         if immediate_route_unavailable is True and next_number == 1 and kind == "immediate":
             cur.execute(
                 """
@@ -2294,6 +2341,7 @@ class OfflineHandoffService:
         payload: HandoffPayload | Mapping[str, object],
         *,
         immediate_route_unavailable: bool = False,
+        defer_immediate_attempt: bool = False,
         before_write: Callable[[sqlite3.Cursor], None] | None = None,
     ) -> HandoffResult:
         # Validate context and input safety BEFORE any replay or DB lookup.
@@ -2406,7 +2454,7 @@ class OfflineHandoffService:
                 )
 
         # Transaction 2: verify committed state afresh before exposing notification eligibility.
-        with self._store.transaction(write=not replayed) as cur:
+        with self._store.transaction(write=not replayed and not defer_immediate_attempt) as cur:
             fresh_history = self._replay_in_cursor(
                 cur,
                 board_id=scope.board_id,
@@ -2446,6 +2494,7 @@ class OfflineHandoffService:
                     ctx_run_id=scope.manual_run_id,
                     now=now,
                     immediate_route_unavailable=immediate_route_unavailable,
+                    commit_attempt=not defer_immediate_attempt,
                 )
 
         return HandoffResult(
@@ -2723,6 +2772,27 @@ class OfflineHandoffService:
                     and handoff.recipient_id != self._reminder_recipient
                 ):
                     continue
+                ineligible_reason: str | None = None
+                if self._recipient_eligibility is not None:
+                    try:
+                        raw_reason = self._recipient_eligibility(handoff)
+                    except Exception:
+                        raw_reason = "recipient_eligibility_error"
+                    if raw_reason is not None:
+                        ineligible_reason = (
+                            raw_reason
+                            if type(raw_reason) is str and raw_reason.strip()
+                            else "recipient_binding_missing"
+                        )
+                allow_imm = (
+                    False
+                    if ineligible_reason is not None
+                    else (
+                        True
+                        if self._allow_immediate is None
+                        else bool(self._allow_immediate(handoff))
+                    )
+                )
                 decision = self._admit_attempt_in_cursor(
                     cur,
                     task_row=task,
@@ -2730,6 +2800,8 @@ class OfflineHandoffService:
                     ctx_principal_id=ctx.principal_id,
                     ctx_run_id=scope.manual_run_id,
                     now=now,
+                    allow_immediate=allow_imm,
+                    recipient_ineligible_reason=ineligible_reason,
                 )
                 decisions[hid] = decision
                 if decision.admitted:

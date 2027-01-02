@@ -123,7 +123,7 @@ def handle(action, args, **kwargs):
 
 
 def register(ctx):
-    for action, note in [('start', 'ready to running'), ('pause', 'running to indefinite scheduled'), ('resume', 'indefinite scheduled to running'), ('finish', 'verified running work to done; URLs allowed in printable summaries, no wake markers')]:
+    for action, note in [('start', 'ready to running'), ('pause', 'running to indefinite scheduled'), ('resume', 'indefinite scheduled to running'), ('finish', 'verified running work to done; URLs allowed in printable summaries, no wake markers; use kanban_handoff -> inspect -> kanban_ack when reporting to a named recipient (optional, not mandatory at every finish)')]:
         name = 'kanban_' + action
         description = 'Record own manual work only; never starts a worker: ' + note
         fields = {'board': {'type': 'string'}, 'task_id': {'type': 'string'}}

@@ -33,8 +33,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 import inspect
+import json
 import logging
 import math
+import secrets
 import sqlite3
 import threading
 import time
@@ -49,7 +51,9 @@ from . import card_predicate, handoff, host_board, host_delivery, host_policy, h
 logger = logging.getLogger(__name__)
 
 CADENCE_SECONDS: float = 600.0
+RECIPIENT_POLL_INTERVAL_SECONDS: float = 0.25
 DRIVER_TASK_NAME: str = "kmw-runner"
+HANDOFF_WAKE_PREFIX: str = "KMW-HANDOFF/1 "
 
 
 def _is_positive_finite(value: Any) -> bool:
@@ -203,6 +207,23 @@ class NarrowH1ScanRuntime:
                 live_receipt=False,
             )
         return self._delivery_sink(request)
+
+
+def _with_tenant(
+    snap: card_predicate.CardSnapshot,
+    tenant_id: str,
+) -> card_predicate.CardSnapshot:
+    if snap.tenant == tenant_id:
+        return snap
+    return card_predicate.CardSnapshot(
+        board_identity=snap.board_identity,
+        tenant=tenant_id,
+        task=snap.task,
+        runs=snap.runs,
+        comments=snap.comments,
+        unsatisfied_parents=snap.unsatisfied_parents,
+        board_archived=snap.board_archived,
+    )
 
 
 def _extract_hold_reason(
@@ -625,6 +646,7 @@ class HostDriverEngine:
         | None = None,
         instance_id: str | None = None,
         coordinator_factory: Callable[..., watchdog.H1Coordinator] | None = None,
+        recipient_handoff: RecipientHandoffCoordinator | None = None,
     ) -> None:
         if not isinstance(scope, host_policy.PluginScope):
             raise TypeError("scope must be a host_policy.PluginScope")
@@ -695,6 +717,7 @@ class HostDriverEngine:
         self._coordinator_factory = (
             watchdog.H1Coordinator if coordinator_factory is None else coordinator_factory
         )
+        self._recipient_handoff = recipient_handoff
         self._held_boards: dict[str, _HeldBoardState] = {}
         self._stopped: bool = False
         self._fence_lock = threading.Lock()
@@ -804,6 +827,71 @@ class HostDriverEngine:
         entries.sort(key=lambda e: (e["task_id"], e["handoff_id"]))
         return entries
 
+    def _policy_drifted(self, policy: host_policy.HostPolicy) -> bool:
+        registered = self._registered_policy
+        if registered is None:
+            return False
+        monitoring = registered.self_delivery is None
+        return (
+            policy.self_delivery != registered.self_delivery
+            or (monitoring and (policy != registered or not _monitor_allowed(self._scope.ctx)))
+        )
+
+    def _make_board_handoff_service(
+        self,
+        activity_store: handoff.SQLiteHandoffStore,
+        owner: str,
+    ) -> handoff.OfflineHandoffService:
+        rh = self._recipient_handoff
+        return handoff.OfflineHandoffService(
+            activity_store,
+            _ClockAdapter(self._clock),
+            reminder_recipient=owner,
+            allow_immediate=rh.allow_immediate if rh is not None else None,
+            recipient_eligibility=rh.check_admissibility if rh is not None else None,
+        )
+
+    def _run_narrow_h1_scan(
+        self,
+        *,
+        slug: str,
+        policy: host_policy.HostPolicy,
+        board_service: handoff.OfflineHandoffService,
+        running_snapshots: Sequence[card_predicate.CardSnapshot],
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        mint_holder: list[CardH1MintResult] = [
+            CardH1MintResult((), {}, "not_evaluated")
+        ]
+
+        def _h1_provider() -> tuple[watchdog.OfflineH1Runtime, ...]:
+            minted = build_card_h1_runtimes(
+                slug=slug,
+                scope=self._scope,
+                policy=policy,
+                board_service=board_service,
+                running_snapshots=running_snapshots,
+                is_runner=False,
+                dispatcher_guard=self._dispatcher_guard,
+                assignee_gate_builder=self._assignee_gate_builder,
+                scope_checker=self._scope_checker,
+            )
+            mint_holder[0] = minted
+            return minted.runtimes
+
+        rh = self._recipient_handoff
+        narrow_rt = NarrowH1ScanRuntime(
+            clock=self._clock,
+            dispatcher_guard=self._dispatcher_guard,
+            route_resolver=rh.resolve_route if rh is not None else self._route_resolver,
+            delivery_sink=rh.deliver if rh is not None else self._delivery_sink,
+        )
+        h1_coord = self._coordinator_factory()
+        h1_res = h1_coord.scan_h1_once(
+            narrow_rt,
+            h1_runtime_provider=_h1_provider,
+        )
+        return h1_res, dict(mint_holder[0].card_reasons)
+
     def _open_held_board(
         self,
         slug: str,
@@ -840,10 +928,8 @@ class HostDriverEngine:
                     "ledger_error",
                     f"Board store for {slug!r} missing ledger or activity handle",
                 )
-            board_service = handoff.OfflineHandoffService(
-                board_store.activity_store,
-                _ClockAdapter(self._clock),
-                reminder_recipient=owner,
+            board_service = self._make_board_handoff_service(
+                board_store.activity_store, owner
             )
             snapshot_provider = self._snapshot_provider_factory(slug)
             snapshot_revalidator = self._snapshot_revalidator_factory(slug)
@@ -898,6 +984,16 @@ class HostDriverEngine:
                 snapshot_revalidator=snapshot_revalidator,
                 route_resolver=_runner_route_resolver if self._route_resolver is not None else None,
                 delivery_sink=self._delivery_sink,
+                h1_route_resolver=(
+                    self._recipient_handoff.resolve_route
+                    if self._recipient_handoff is not None
+                    else None
+                ),
+                h1_delivery_sink=(
+                    self._recipient_handoff.deliver
+                    if self._recipient_handoff is not None
+                    else None
+                ),
                 dispatcher_guard=self._dispatcher_guard,
                 h1_runtime_provider=_h1_provider,
             )
@@ -1109,29 +1205,9 @@ class HostDriverEngine:
                 revalidator=snapshot_revalidator,
                 now_ts=now_ts,
             )
-            board_service = handoff.OfflineHandoffService(
-                board_store.activity_store,
-                _ClockAdapter(self._clock),
-                reminder_recipient=owner,
+            board_service = self._make_board_handoff_service(
+                board_store.activity_store, owner
             )
-            mint_holder: list[CardH1MintResult] = [
-                CardH1MintResult((), {}, "not_evaluated")
-            ]
-
-            def _h1_provider() -> tuple[watchdog.OfflineH1Runtime, ...]:
-                minted = build_card_h1_runtimes(
-                    slug=slug,
-                    scope=self._scope,
-                    policy=policy,
-                    board_service=board_service,
-                    running_snapshots=running_snaps,
-                    is_runner=False,
-                    dispatcher_guard=self._dispatcher_guard,
-                    assignee_gate_builder=self._assignee_gate_builder,
-                    scope_checker=self._scope_checker,
-                )
-                mint_holder[0] = minted
-                return minted.runtimes
 
             owner_result = {}
             if owned:
@@ -1160,22 +1236,17 @@ class HostDriverEngine:
                     owner_result['owner_scan'] = {'ok': False, 'code': 'owner_scan_failed'}
             if policy.self_delivery is None:
                 return owner_result
-            narrow_rt = NarrowH1ScanRuntime(
-                clock=self._clock,
-                dispatcher_guard=self._dispatcher_guard,
-                route_resolver=self._route_resolver,
-                delivery_sink=self._delivery_sink,
-            )
-            h1_coord = self._coordinator_factory()
-            h1_res = h1_coord.scan_h1_once(
-                narrow_rt,
-                h1_runtime_provider=_h1_provider,
+            h1_res, card_reasons = self._run_narrow_h1_scan(
+                slug=slug,
+                policy=policy,
+                board_service=board_service,
+                running_snapshots=running_snaps,
             )
             return {
                 **owner_result,
                 "h1_scan": h1_res,
                 "projection": proj.to_dict(),
-                "h1_card_reasons": dict(mint_holder[0].card_reasons),
+                "h1_card_reasons": card_reasons,
             }
         finally:
             board_store.close()
@@ -1259,11 +1330,8 @@ class HostDriverEngine:
             }
         policy = pol_res.policy
 
-        registered = self._registered_policy
-        monitoring = registered is not None and registered.self_delivery is None
-        if (registered is not None and policy.self_delivery != registered.self_delivery) or (
-            monitoring and (policy != registered or not _monitor_allowed(self._scope.ctx))
-        ):
+        monitoring = self._registered_policy is not None and self._registered_policy.self_delivery is None
+        if self._policy_drifted(policy):
             for held_slug in list(self._held_boards):
                 self.drain(held_slug, blocking=False)
             return {"ok": False, "reason": "driver_policy_changed", "owner": owner, "boards": {}}
@@ -1446,6 +1514,325 @@ class HostDriverEngine:
             "boards": board_results,
         }
 
+    def run_recipient_handoffs(self) -> dict[str, Any]:
+        """Bounded check of shared committed activity.db for tasks with trusted recipient bindings."""
+        if self._stopped:
+            return {
+                "ok": False,
+                "reason": "engine_stopped",
+                "owner": self._scope.owner,
+                "boards": {},
+            }
+        if self._recipient_handoff is None:
+            return {
+                "ok": True,
+                "reason": "recipient_handoff_disabled",
+                "owner": self._scope.owner,
+                "boards": {},
+            }
+
+        scope_res = self._scope_checker(self._scope)
+        if not scope_res.ok or scope_res.owner is None:
+            return {
+                "ok": False,
+                "reason": scope_res.reason,
+                "owner": scope_res.owner or self._scope.owner,
+                "boards": {},
+            }
+        owner = scope_res.owner
+        if owner != self._recipient_handoff.owner:
+            return {
+                "ok": False,
+                "reason": "scope_owner_mismatch",
+                "owner": owner,
+                "boards": {},
+            }
+
+        pol_res = self._resolve_policy(owner)
+        if not pol_res.ok or pol_res.policy is None:
+            return {
+                "ok": False,
+                "reason": pol_res.reason,
+                "owner": owner,
+                "boards": {},
+            }
+        policy = pol_res.policy
+
+        if self._policy_drifted(policy):
+            return {
+                "ok": False,
+                "reason": "driver_policy_changed",
+                "owner": owner,
+                "boards": {},
+            }
+        if not _monitor_allowed(self._scope.ctx):
+            return {
+                "ok": False,
+                "reason": "gateway_injection_not_consented",
+                "owner": owner,
+                "boards": {},
+            }
+
+        guard_ok, guard_reason = self._dispatcher_guard()
+        if not guard_ok:
+            return {
+                "ok": True,
+                "reason": guard_reason,
+                "owner": owner,
+                "boards": {},
+            }
+
+        bindings = self._recipient_handoff.bindings.snapshot_bindings()
+        if not bindings:
+            return {
+                "ok": True,
+                "reason": "no_bindings",
+                "owner": owner,
+                "boards": {},
+            }
+
+        now_ts = self._safe_now()
+        if now_ts is None:
+            return {
+                "ok": False,
+                "reason": "invalid_clock",
+                "owner": owner,
+                "boards": {},
+            }
+
+        try:
+            raw_slugs = self._list_boards(policy.board_names())
+        except host_board.HostBoardError as exc:
+            return {
+                "ok": False,
+                "reason": exc.code,
+                "owner": owner,
+                "boards": {},
+            }
+        approved_slugs = {
+            slug for slug in raw_slugs if type(slug) is str and slug != "default"
+        }
+
+        by_board: dict[str, list[TrustedRecipientBinding]] = {}
+        for binding in bindings:
+            if binding.recipient_id != owner:
+                continue
+            if binding.board_id not in approved_slugs:
+                continue
+            entry = policy.find_board_entry(binding.board_id, binding.tenant_id)
+            if (
+                entry is None
+                or entry.board != binding.board_id
+                or entry.tenant != binding.tenant_id
+            ):
+                continue
+            if not self._recipient_handoff.is_platform_connected(binding.platform):
+                continue
+            by_board.setdefault(binding.board_id, []).append(binding)
+
+        if not by_board:
+            return {
+                "ok": True,
+                "reason": "no_connected_bindings",
+                "owner": owner,
+                "boards": {},
+            }
+
+        approved_scopes = frozenset(policy.approved_scopes())
+        board_results: dict[str, dict[str, Any]] = {}
+
+        for slug, board_bindings in by_board.items():
+            if self._stopped:
+                break
+            running_candidates: list[
+                tuple[TrustedRecipientBinding, card_predicate.CardSnapshot]
+            ] = []
+            for binding in board_bindings:
+                try:
+                    persisted = self._recipient_handoff._persisted_task_reader(
+                        slug, binding.tenant_id, binding.task_id
+                    )
+                except Exception:
+                    continue
+                if persisted is None:
+                    continue
+                snap, created_by, persisted_session_id = persisted
+                if (
+                    not isinstance(snap, card_predicate.CardSnapshot)
+                    or snap.board_archived
+                    or snap.board_identity != slug
+                    or snap.task.id != binding.task_id
+                    or snap.task.tenant != binding.tenant_id
+                    or (snap.tenant is not None and snap.tenant != binding.tenant_id)
+                    or snap.task.status != "running"
+                    or type(snap.task.current_run_id) is not int
+                    or snap.task.current_run_id <= 0
+                    or not _is_raw_nonempty_str(snap.task.assignee)
+                    or snap.task.assignee == owner
+                    or created_by != owner
+                    or persisted_session_id != binding.session_id
+                ):
+                    continue
+                running_candidates.append((binding, snap))
+
+            if not running_candidates:
+                continue
+
+            held_state = self._held_boards.get(slug)
+            transient_store: host_store.BoardStore | None = None
+            try:
+                if (
+                    held_state is not None
+                    and not getattr(held_state.board_store, "_closed", False)
+                    and held_state.board_store.activity_store is not None
+                ):
+                    held_state.board_store.check_board_identity()
+                    activity_store = held_state.board_store.activity_store
+                else:
+                    transient_store = self._open_board_store(
+                        slug,
+                        open_ledger=False,
+                        open_activity=True,
+                        open_receiver=False,
+                    )
+                    transient_store.check_board_identity()
+                    activity_store = transient_store.activity_store
+                if activity_store is None:
+                    continue
+
+                active_snaps: list[card_predicate.CardSnapshot] = []
+                snapshot_revalidator = self._snapshot_revalidator_factory(slug)
+                for binding, snap in running_candidates:
+                    try:
+                        existing_state = activity_store.get_task_snapshot(
+                            board_id=slug,
+                            tenant_id=binding.tenant_id,
+                            task_id=binding.task_id,
+                        )
+                    except handoff.ScopeMismatchError:
+                        continue
+                    if existing_state is None:
+                        continue
+                    task = snap.task
+                    run_id = task.current_run_id
+                    assert type(run_id) is int and run_id > 0
+                    assert _is_raw_nonempty_str(task.assignee)
+                    claim_token = (
+                        task.claim_lock
+                        if (type(task.claim_lock) is str and task.claim_lock.strip())
+                        else None
+                    )
+                    eval_snap = _with_tenant(snap, binding.tenant_id)
+                    hold_reason = _extract_hold_reason(
+                        eval_snap,
+                        now_ts=now_ts,
+                        approved_scopes=approved_scopes,
+                    )
+
+                    def _is_still_current(
+                        _slug: str = slug,
+                        _tenant: str = binding.tenant_id,
+                        _task_id: str = binding.task_id,
+                        _run_id: int = run_id,
+                        _assignee: str = task.assignee,
+                        _claim: str | None = claim_token,
+                    ) -> bool:
+                        fresh = snapshot_revalidator(_slug, _tenant, _task_id)
+                        if (
+                            fresh is None
+                            or not isinstance(fresh, card_predicate.CardSnapshot)
+                            or fresh.board_archived
+                            or fresh.board_identity != _slug
+                            or fresh.task.id != _task_id
+                            or fresh.task.tenant != _tenant
+                            or (fresh.tenant is not None and fresh.tenant != _tenant)
+                        ):
+                            return False
+                        fresh_claim = (
+                            fresh.task.claim_lock
+                            if (
+                                type(fresh.task.claim_lock) is str
+                                and fresh.task.claim_lock.strip()
+                            )
+                            else None
+                        )
+                        return (
+                            fresh.task.status == "running"
+                            and fresh.task.current_run_id == _run_id
+                            and fresh.task.assignee == _assignee
+                            and fresh_claim == _claim
+                        )
+
+                    try:
+                        applied = activity_store._sync_task_state_if_current(
+                            slug,
+                            binding.tenant_id,
+                            binding.task_id,
+                            run_id,
+                            task.assignee,
+                            task.status,
+                            claim_token,
+                            hold_reason,
+                            is_current=_is_still_current,
+                        )
+                    except handoff.ValidationError:
+                        continue
+                    if applied:
+                        active_snaps.append(snap)
+
+                if not active_snaps:
+                    continue
+
+                board_service = self._make_board_handoff_service(
+                    activity_store, owner
+                )
+                h1_res, card_reasons = self._run_narrow_h1_scan(
+                    slug=slug,
+                    policy=policy,
+                    board_service=board_service,
+                    running_snapshots=tuple(active_snaps),
+                )
+                board_results[slug] = {
+                    "h1_scan": h1_res,
+                    "h1_card_reasons": card_reasons,
+                }
+            except host_board.HostBoardError as exc:
+                board_results[slug] = {
+                    "h1_scan": {
+                        "ok": False,
+                        "scanned": False,
+                        "code": exc.code,
+                        "error": str(exc),
+                    }
+                }
+            except Exception as exc:
+                logger.exception(
+                    "Recipient handoff check failed for slug=%s owner=%s",
+                    slug,
+                    owner,
+                )
+                board_results[slug] = {
+                    "h1_scan": {
+                        "ok": False,
+                        "scanned": False,
+                        "code": "recipient_handoff_scan_error",
+                        "error": str(exc),
+                    }
+                }
+            finally:
+                if transient_store is not None:
+                    try:
+                        transient_store.close()
+                    except Exception:
+                        pass
+
+        return {
+            "ok": True,
+            "reason": "ok",
+            "owner": owner,
+            "boards": board_results,
+        }
+
     def drain(
         self,
         slug: str,
@@ -1568,6 +1955,8 @@ class HostAsyncDriver:
         monotonic: Callable[[], float] | None = None,
         sleep: Callable[[float], Any] | None = None,
         cadence_seconds: float = CADENCE_SECONDS,
+        recipient_handoff: RecipientHandoffCoordinator | None = None,
+        recipient_poll_interval: float = RECIPIENT_POLL_INTERVAL_SECONDS,
     ) -> None:
         if not isinstance(scope, host_policy.PluginScope):
             raise TypeError("scope must be a host_policy.PluginScope")
@@ -1581,6 +1970,10 @@ class HostAsyncDriver:
             raise TypeError("sleep must be callable or None")
         if not _is_positive_finite(cadence_seconds):
             raise ValueError(f"cadence_seconds must be positive and finite, got {cadence_seconds!r}")
+        if not _is_positive_finite(recipient_poll_interval):
+            raise ValueError(
+                f"recipient_poll_interval must be positive and finite, got {recipient_poll_interval!r}"
+            )
 
         self._engine = engine
         self._scope = scope
@@ -1591,6 +1984,8 @@ class HostAsyncDriver:
         self._monotonic = time.monotonic if monotonic is None else monotonic
         self._sleep = asyncio.sleep if sleep is None else sleep
         self._cadence_seconds = float(cadence_seconds)
+        self._recipient_handoff = recipient_handoff
+        self._recipient_poll_interval = float(recipient_poll_interval)
         self._stopped: bool = False
         self._drained: bool = False
         self._last_shutdown_result: Any = None
@@ -1598,6 +1993,10 @@ class HostAsyncDriver:
         self._adapters: dict[str, Any] = {}
         self._tick_lock = threading.Lock()
         self._shutdown_lock = threading.Lock()
+        self._wake_lock = threading.Lock()
+        self._wake_loop: asyncio.AbstractEventLoop | None = None
+        self._wake_event: asyncio.Event | None = None
+        self._wake_pending: bool = False
 
     @property
     def owner(self) -> str | None:
@@ -1637,9 +2036,9 @@ class HostAsyncDriver:
                 self._drained = True
             return res
 
-    def _run_boards_in_thread(self) -> Any:
+    def _run_in_thread(self, worker_fn: Callable[[], Any]) -> Any:
         try:
-            return self._engine.run_boards()
+            return worker_fn()
         finally:
             try:
                 if self._stopped:
@@ -1647,16 +2046,40 @@ class HostAsyncDriver:
             finally:
                 self._tick_lock.release()
 
-    async def tick_once(self, adapter: Any) -> dict[str, Any]:
-        """Run one gated tick via asyncio.to_thread(engine.run_boards), skipping+logging if blocked."""
+    def _run_recipient_handoffs(self) -> Any:
+        fn = getattr(self._engine, "run_recipient_handoffs", None)
+        if callable(fn):
+            return fn()
+        return {"ok": True, "reason": "recipient_handoff_disabled", "boards": {}}
+
+    def notify_recipient_binding(self) -> None:
+        """Thread-safely wake the async driver sleep loop when a trusted binding or reconnect arrives."""
+        with self._wake_lock:
+            self._wake_pending = True
+            loop = self._wake_loop
+            event = self._wake_event
+        if loop is not None and event is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                pass
+
+    async def _run_gated_tick(
+        self,
+        adapter: Any,
+        worker_fn: Callable[[], Any],
+        *,
+        log_skips: bool,
+    ) -> dict[str, Any]:
         if self._stopped:
             return {"ok": True, "skipped": True, "reason": "driver_stopped"}
 
         if not self._tick_lock.acquire(blocking=False):
-            logger.info(
-                "Skipping tick: reason=previous_tick_running owner=%s",
-                self.owner,
-            )
+            if log_skips:
+                logger.info(
+                    "Skipping tick: reason=previous_tick_running owner=%s",
+                    self.owner,
+                )
             return {"ok": True, "skipped": True, "reason": "previous_tick_running"}
 
         handed_off = False
@@ -1667,18 +2090,20 @@ class HostAsyncDriver:
             try:
                 sres = self._scope_checker(self._scope)
             except Exception:
-                logger.exception(
-                    "Skipping tick: reason=scope_check_error owner=%s",
-                    self.owner,
-                )
+                if log_skips:
+                    logger.exception(
+                        "Skipping tick: reason=scope_check_error owner=%s",
+                        self.owner,
+                    )
                 return {"ok": False, "skipped": True, "reason": "scope_check_error"}
             if not getattr(sres, "ok", False):
                 reason = getattr(sres, "reason", None) or "scope_failed"
-                logger.warning(
-                    "Skipping tick: reason=%s owner=%s",
-                    reason,
-                    self.owner,
-                )
+                if log_skips:
+                    logger.warning(
+                        "Skipping tick: reason=%s owner=%s",
+                        reason,
+                        self.owner,
+                    )
                 return {"ok": True, "skipped": True, "reason": reason}
 
             try:
@@ -1688,16 +2113,18 @@ class HostAsyncDriver:
                     else _invoke_check_paused(self._check_paused)
                 )
             except Exception:
-                logger.exception(
-                    "Skipping tick: reason=estop_check_error owner=%s",
-                    self.owner,
-                )
+                if log_skips:
+                    logger.exception(
+                        "Skipping tick: reason=estop_check_error owner=%s",
+                        self.owner,
+                    )
                 return {"ok": False, "skipped": True, "reason": "estop_check_error"}
             if paused:
-                logger.info(
-                    "Skipping tick: reason=estop_engaged owner=%s",
-                    self.owner,
-                )
+                if log_skips:
+                    logger.info(
+                        "Skipping tick: reason=estop_engaged owner=%s",
+                        self.owner,
+                    )
                 return {"ok": True, "skipped": True, "reason": "estop_engaged"}
 
             try:
@@ -1706,20 +2133,73 @@ class HostAsyncDriver:
             except Exception:
                 connected = False
             if not connected:
-                logger.info(
-                    "Skipping tick: reason=adapter_disconnected owner=%s",
-                    self.owner,
-                )
+                if log_skips:
+                    logger.info(
+                        "Skipping tick: reason=adapter_disconnected owner=%s",
+                        self.owner,
+                    )
                 return {"ok": True, "skipped": True, "reason": "adapter_disconnected"}
 
             handed_off = True
-            return await asyncio.to_thread(self._run_boards_in_thread)
+            return await asyncio.to_thread(self._run_in_thread, worker_fn)
         finally:
             if not handed_off:
                 self._tick_lock.release()
 
+    async def tick_recipient_handoffs(self, adapter: Any) -> dict[str, Any]:
+        """Run one gated bounded recipient-handoff check via asyncio.to_thread."""
+        return await self._run_gated_tick(
+            adapter, self._run_recipient_handoffs, log_skips=False
+        )
+
+    async def _sleep_or_wake(self, delay: float, wake_event: asyncio.Event) -> bool:
+        """Sleep for `delay` seconds unless woken early by `wake_event`. Returns True if woken early."""
+        sleep_task = asyncio.create_task(self._sleep(delay))
+        wake_task = asyncio.create_task(wake_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {sleep_task, wake_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        except BaseException:
+            for task in (sleep_task, wake_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(sleep_task, wake_task, return_exceptions=True)
+            raise
+
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+        if sleep_task in done:
+            sleep_task.result()
+            return False
+
+        with self._wake_lock:
+            self._wake_pending = False
+            wake_event.clear()
+        return True
+
+    async def tick_once(self, adapter: Any) -> dict[str, Any]:
+        """Run one gated tick via asyncio.to_thread(engine.run_boards), skipping+logging if blocked."""
+        return await self._run_gated_tick(
+            adapter, self._engine.run_boards, log_skips=True
+        )
+
     async def run(self, adapter: Any) -> None:
         """Immediate tick at t0, then sleep to smallest t0 + 600*k > now until cancelled/fenced."""
+        wake_event: asyncio.Event | None = None
+        if self._recipient_handoff is not None:
+            loop = asyncio.get_running_loop()
+            wake_event = asyncio.Event()
+            with self._wake_lock:
+                self._wake_loop = loop
+                self._wake_event = wake_event
+                if self._wake_pending:
+                    self._wake_pending = False
+                    wake_event.set()
         try:
             if self._stopped:
                 return
@@ -1729,6 +2209,13 @@ class HostAsyncDriver:
                 await self.tick_once(adapter)
                 if self._stopped:
                     break
+                if (
+                    self._recipient_handoff is not None
+                    and self._recipient_handoff.bindings.has_bindings()
+                ):
+                    await self.tick_recipient_handoffs(adapter)
+                    if self._stopped:
+                        break
                 now = float(self._monotonic())
                 next_due = next_aligned_tick(t0, now, self._cadence_seconds)
                 if next_due > next_expected + self._cadence_seconds + 1e-9:
@@ -1742,8 +2229,34 @@ class HostAsyncDriver:
                             self.owner,
                         )
                 next_expected = next_due
-                await self._sleep(next_due - now)
+                if wake_event is None or self._recipient_handoff is None:
+                    await self._sleep(next_due - now)
+                else:
+                    while not self._stopped:
+                        cur = float(self._monotonic())
+                        remaining = next_due - cur
+                        if remaining <= 0.0:
+                            break
+                        if self._recipient_handoff.bindings.has_bindings():
+                            delay = min(self._recipient_poll_interval, remaining)
+                            await self._sleep_or_wake(delay, wake_event)
+                            if self._stopped:
+                                break
+                            if float(self._monotonic()) < next_due:
+                                await self.tick_recipient_handoffs(adapter)
+                            else:
+                                break
+                        else:
+                            woke_early = await self._sleep_or_wake(remaining, wake_event)
+                            if not woke_early:
+                                break
+                            if not self._stopped and self._recipient_handoff.bindings.has_bindings():
+                                await self.tick_recipient_handoffs(adapter)
         finally:
+            if wake_event is not None:
+                with self._wake_lock:
+                    self._wake_loop = None
+                    self._wake_event = None
             self._stopped = True
             self._stop_engine()
             self._drain_once()
@@ -1752,10 +2265,1250 @@ class HostAsyncDriver:
         """Idempotent unload callback: fence, cancel driver task, drain engine."""
         self._stopped = True
         self._stop_engine()
+        self.notify_recipient_binding()
         task = self._task
         if task is not None and not task.done():
             task.cancel()
         return self._drain_once()
+
+
+def _is_raw_nonempty_str(value: Any) -> bool:
+    return type(value) is str and bool(value) and not value.isspace()
+
+
+@dataclass(frozen=True)
+class TrustedRecipientBinding:
+    """Per-instance verified recipient-owned session binding for one task."""
+
+    recipient_id: str
+    board_id: str
+    tenant_id: str
+    task_id: str
+    session_key: str
+    platform: str
+    session_id: str
+    captured_at: float
+
+
+def _default_session_context_reader() -> tuple[str | None, str | None, str | None, str | None]:
+    try:
+        from gateway import session_context
+    except Exception:
+        return (None, None, None, None)
+    return (
+        session_context.bound_session_key(),
+        session_context.bound_session_env("HERMES_SESSION_PLATFORM"),
+        session_context.bound_session_env("HERMES_SESSION_ID"),
+        session_context.bound_session_env("HERMES_SESSION_PROFILE"),
+    )
+
+
+def _default_read_persisted_task(
+    board: str,
+    tenant: str,
+    task_id: str,
+) -> tuple[card_predicate.CardSnapshot, str | None, str | None] | None:
+    snap = host_board.revalidate_card_snapshot(board, tenant, task_id)
+    if snap is None or not isinstance(snap, card_predicate.CardSnapshot):
+        return None
+    created_by = getattr(snap.task, "created_by", None)
+    session_id = getattr(snap.task, "session_id", None)
+    if not (_is_raw_nonempty_str(created_by) and _is_raw_nonempty_str(session_id)):
+        try:
+            from hermes_cli import kanban_db
+        except Exception:
+            return None
+        try:
+            with host_board.open_readonly_board_connection(board) as conn:
+                task_row = kanban_db.get_task(conn, task_id)
+        except Exception:
+            return None
+        if (
+            task_row is None
+            or getattr(task_row, "id", None) != task_id
+            or getattr(task_row, "tenant", None) != tenant
+        ):
+            return None
+        created_by = getattr(task_row, "created_by", None)
+        session_id = getattr(task_row, "session_id", None)
+    return (snap, created_by, session_id)
+
+
+def _is_registered_create_call(tool_name: Any, args: Mapping[str, Any]) -> bool:
+    if tool_name == "kanban_create":
+        return True
+    if tool_name == "kanban":
+        action_keys = [key for key in ("action", "command", "operation") if key in args]
+        return bool(action_keys) and all(args.get(key) == "create" for key in action_keys)
+    return False
+
+
+class RecipientBindingRegistry:
+    """In-memory, recipient-owned task->session bindings captured from verified create turns."""
+
+    def __init__(
+        self,
+        *,
+        scope: host_policy.PluginScope,
+        owner: str,
+        stop_predicate: Callable[[], bool] | None = None,
+        policy_loader: Callable[[], host_policy.PolicyLoadResult] | None = None,
+        session_context_reader: Callable[
+            [], tuple[str | None, str | None, str | None, str | None]
+        ]
+        | None = None,
+        persisted_task_reader: Callable[
+            [str, str, str],
+            tuple[card_predicate.CardSnapshot, str | None, str | None] | None,
+        ]
+        | None = None,
+        clock: Callable[[], int | float] | None = None,
+    ) -> None:
+        self._scope = scope
+        self._owner = owner
+        self._stop_predicate = (lambda: False) if stop_predicate is None else stop_predicate
+        self._policy_loader = (
+            (lambda: host_policy.load_policy(scope, at_register=False, check_session=False))
+            if policy_loader is None
+            else policy_loader
+        )
+        self._session_context_reader = (
+            _default_session_context_reader
+            if session_context_reader is None
+            else session_context_reader
+        )
+        self._persisted_task_reader = (
+            _default_read_persisted_task
+            if persisted_task_reader is None
+            else persisted_task_reader
+        )
+        self._clock: Callable[[], int | float] = time.time if clock is None else clock
+        self._lock = threading.Lock()
+        self._bindings: dict[tuple[str, str, str], TrustedRecipientBinding] = {}
+        self._invalidated_generations: dict[tuple[str, str, str], None] = {}
+        self._on_binding_added: Callable[[], None] | None = None
+
+    def set_on_binding_added(self, callback: Callable[[], None] | None) -> None:
+        with self._lock:
+            self._on_binding_added = callback
+
+    def has_bindings(self) -> bool:
+        with self._lock:
+            return any(
+                (b.platform, b.session_key, b.session_id) not in self._invalidated_generations
+                for b in self._bindings.values()
+            )
+
+    def get(
+        self,
+        board_id: str,
+        tenant_id: str,
+        task_id: str,
+    ) -> TrustedRecipientBinding | None:
+        if not (
+            _is_raw_nonempty_str(board_id)
+            and _is_raw_nonempty_str(tenant_id)
+            and _is_raw_nonempty_str(task_id)
+        ):
+            return None
+        with self._lock:
+            binding = self._bindings.get((board_id, tenant_id, task_id))
+            if binding is None:
+                return None
+            if (
+                binding.platform,
+                binding.session_key,
+                binding.session_id,
+            ) in self._invalidated_generations:
+                return None
+            return binding
+
+    def snapshot_bindings(self) -> tuple[TrustedRecipientBinding, ...]:
+        with self._lock:
+            return tuple(
+                b
+                for b in self._bindings.values()
+                if (b.platform, b.session_key, b.session_id) not in self._invalidated_generations
+            )
+
+    def invalidate_session_generation(
+        self,
+        *,
+        platform: str,
+        session_key: str,
+        obsolete_session_id: str,
+    ) -> int:
+        """Invalidate bindings pinned to a provably obsolete session_id generation on (platform, session_key)."""
+        if not (
+            _is_raw_nonempty_str(platform)
+            and _is_raw_nonempty_str(session_key)
+            and _is_raw_nonempty_str(obsolete_session_id)
+        ):
+            return 0
+        gen_key = (platform, session_key, obsolete_session_id)
+        removed = 0
+        with self._lock:
+            self._invalidated_generations[gen_key] = None
+            while len(self._invalidated_generations) > 512:
+                oldest = next(iter(self._invalidated_generations))
+                self._invalidated_generations.pop(oldest, None)
+            stale_keys = [
+                key
+                for key, existing in self._bindings.items()
+                if (
+                    existing.recipient_id == self._owner
+                    and existing.platform == platform
+                    and existing.session_key == session_key
+                    and existing.session_id == obsolete_session_id
+                )
+            ]
+            for key in stale_keys:
+                self._bindings.pop(key, None)
+                removed += 1
+        return removed
+
+    def clear(self) -> None:
+        with self._lock:
+            self._bindings.clear()
+            self._invalidated_generations.clear()
+
+    def on_post_tool_call(self, **kwargs: Any) -> None:
+        if self._stop_predicate():
+            return
+        if kwargs.get("status") != "ok":
+            return
+        if kwargs.get("error_type") is not None or kwargs.get("error_message") is not None:
+            return
+        args = kwargs.get("args")
+        if not isinstance(args, Mapping):
+            return
+        if not _is_registered_create_call(kwargs.get("tool_name"), args):
+            return
+
+        raw_result = kwargs.get("result")
+        parsed: Any = None
+        if type(raw_result) is str:
+            try:
+                parsed = json.loads(raw_result)
+            except ValueError:
+                return
+        elif isinstance(raw_result, Mapping):
+            parsed = raw_result
+        if not isinstance(parsed, Mapping):
+            return
+        if parsed.get("ok") is False or parsed.get("error") is not None:
+            return
+
+        board = args.get("board")
+        tenant = args.get("tenant")
+        task_id = parsed.get("task_id")
+        if not (
+            _is_raw_nonempty_str(board)
+            and board != "default"
+            and _is_raw_nonempty_str(tenant)
+            and _is_raw_nonempty_str(task_id)
+        ):
+            return
+        if parsed.get("board") is not None and parsed.get("board") != board:
+            return
+        if parsed.get("tenant") is not None and parsed.get("tenant") != tenant:
+            return
+
+        try:
+            bound_key, bound_platform, bound_session_id, bound_profile = (
+                self._session_context_reader()
+            )
+        except Exception:
+            return
+        if not (
+            _is_raw_nonempty_str(bound_key)
+            and _is_raw_nonempty_str(bound_platform)
+            and _is_raw_nonempty_str(bound_session_id)
+            and _is_raw_nonempty_str(bound_profile)
+        ):
+            return
+        if bound_profile != self._owner:
+            return
+        hook_session_id = kwargs.get("session_id")
+        if hook_session_id is not None and (
+            type(hook_session_id) is not str or hook_session_id != bound_session_id
+        ):
+            return
+
+        try:
+            pol_res = self._policy_loader()
+        except Exception:
+            return
+        if not pol_res.ok or pol_res.policy is None or pol_res.policy.owner != self._owner:
+            return
+        board_entry = pol_res.policy.find_board_entry(board, tenant)
+        if (
+            board_entry is None
+            or board_entry.board != board
+            or board_entry.tenant != tenant
+        ):
+            return
+
+        try:
+            persisted = self._persisted_task_reader(board, tenant, task_id)
+        except Exception:
+            return
+        if persisted is None:
+            return
+        snap, created_by, persisted_session_id = persisted
+        if (
+            not isinstance(snap, card_predicate.CardSnapshot)
+            or snap.board_archived
+            or snap.board_identity != board
+            or snap.task.id != task_id
+            or snap.task.tenant != tenant
+            or (snap.tenant is not None and snap.tenant != tenant)
+        ):
+            return
+        if created_by != self._owner or persisted_session_id != bound_session_id:
+            return
+        if args.get("assignee") is not None and snap.task.assignee != args.get("assignee"):
+            return
+
+        raw_now = self._clock()
+        if not _is_positive_finite(raw_now):
+            return
+
+        binding = TrustedRecipientBinding(
+            recipient_id=self._owner,
+            board_id=board,
+            tenant_id=tenant,
+            task_id=task_id,
+            session_key=bound_key,
+            platform=bound_platform,
+            session_id=bound_session_id,
+            captured_at=float(raw_now),
+        )
+        key = (board, tenant, task_id)
+        gen_key = (bound_platform, bound_key, bound_session_id)
+        notify_cb: Callable[[], None] | None = None
+        with self._lock:
+            if gen_key in self._invalidated_generations:
+                logger.warning(
+                    "Ignoring recipient binding for invalidated session generation board=%s task=%s owner=%s",
+                    board,
+                    task_id,
+                    self._owner,
+                )
+                return
+            existing = self._bindings.get(key)
+            if existing is not None:
+                if existing != binding:
+                    logger.warning(
+                        "Ignoring conflicting recipient binding replay for board=%s task=%s owner=%s",
+                        board,
+                        task_id,
+                        self._owner,
+                    )
+                return
+            self._bindings[key] = binding
+            notify_cb = self._on_binding_added
+        if callable(notify_cb):
+            try:
+                notify_cb()
+            except Exception:
+                logger.debug("Recipient binding wake callback failed", exc_info=True)
+
+
+@dataclass(frozen=True)
+class _PendingHandoffWake:
+    recipient_id: str
+    board_id: str
+    tenant_id: str
+    task_id: str
+    run_id: int
+    handoff_id: str
+    attempt_id: int
+    attempt_number: int
+    binding: TrustedRecipientBinding
+
+
+class RecipientHandoffCoordinator:
+    """Recipient-owned opaque one-use wake delivery and fresh pre_llm_call verifier for H1 handoffs."""
+
+    def __init__(
+        self,
+        *,
+        scope: host_policy.PluginScope,
+        owner: str,
+        bindings: RecipientBindingRegistry,
+        stop_predicate: Callable[[], bool] | None = None,
+        scope_checker: Callable[..., host_policy.ScopeCheckResult] | None = None,
+        policy_loader: Callable[[], host_policy.PolicyLoadResult] | None = None,
+        dispatcher_guard: Callable[[], tuple[bool, str]] | None = None,
+        session_context_reader: Callable[
+            [], tuple[str | None, str | None, str | None, str | None]
+        ]
+        | None = None,
+        persisted_task_reader: Callable[
+            [str, str, str],
+            tuple[card_predicate.CardSnapshot, str | None, str | None] | None,
+        ]
+        | None = None,
+        open_board_store: Callable[..., host_store.BoardStore] | None = None,
+        held_activity_accessor: Callable[[str], handoff.SQLiteHandoffStore | None]
+        | None = None,
+        clock: Callable[[], int | float] | None = None,
+        adapters: Mapping[str, Any] | None = None,
+        max_pending_wakes: int = 256,
+    ) -> None:
+        self._scope = scope
+        self._owner = owner
+        self._bindings = bindings
+        self._stop_predicate = (lambda: False) if stop_predicate is None else stop_predicate
+        self._scope_checker = (
+            host_policy.scope_ok if scope_checker is None else scope_checker
+        )
+        self._policy_loader = (
+            (lambda: host_policy.load_policy(scope, at_register=False, check_session=False))
+            if policy_loader is None
+            else policy_loader
+        )
+        self._dispatcher_guard = (
+            host_board.check_dispatcher_guard
+            if dispatcher_guard is None
+            else dispatcher_guard
+        )
+        self._session_context_reader = (
+            _default_session_context_reader
+            if session_context_reader is None
+            else session_context_reader
+        )
+        self._persisted_task_reader = (
+            _default_read_persisted_task
+            if persisted_task_reader is None
+            else persisted_task_reader
+        )
+        self._open_board_store = (
+            host_store.open_board_store
+            if open_board_store is None
+            else open_board_store
+        )
+        self._held_activity_accessor = held_activity_accessor
+        self._clock: Callable[[], int | float] = time.time if clock is None else clock
+        self._adapters: Mapping[str, Any] | None = adapters
+        self._max_pending_wakes = max(1, int(max_pending_wakes))
+        self._lock = threading.Lock()
+        self._pending_wakes: dict[str, _PendingHandoffWake] = {}
+        self._events: list[dict[str, Any]] = []
+
+    @property
+    def owner(self) -> str:
+        return self._owner
+
+    @property
+    def bindings(self) -> RecipientBindingRegistry:
+        return self._bindings
+
+    def set_adapters_ref(self, adapters: Mapping[str, Any] | None) -> None:
+        self._adapters = adapters
+
+    def is_platform_connected(self, platform: str) -> bool:
+        if not _is_raw_nonempty_str(platform):
+            return False
+        adapters = self._adapters
+        if adapters is None:
+            return False
+        adapter = adapters.get(platform)
+        if adapter is None:
+            return False
+        try:
+            return getattr(adapter, "is_connected", False) is True
+        except Exception:
+            return False
+
+    def clear(self) -> None:
+        with self._lock:
+            self._pending_wakes.clear()
+
+    def _safe_now(self) -> float | None:
+        try:
+            raw = self._clock()
+        except Exception:
+            return None
+        if not _is_positive_finite(raw):
+            return None
+        return float(raw)
+
+    def _persist_producer_outcome(
+        self,
+        request: watchdog.DeliveryRequest,
+        outcome: watchdog.DeliveryOutcome,
+        *,
+        fallback_now: float | None = None,
+    ) -> None:
+        now_ts = self._safe_now()
+        if now_ts is None:
+            now_ts = fallback_now
+        host_delivery.persist_h1_producer_outcome(
+            request,
+            outcome,
+            now_ts=now_ts,
+            open_board_store=self._open_board_store,
+            held_activity_accessor=self._held_activity_accessor,
+        )
+
+    def _invalidate_obsolete_generation(
+        self,
+        *,
+        platform: str,
+        session_key: str,
+        obsolete_session_id: str,
+    ) -> int:
+        removed_bindings = self._bindings.invalidate_session_generation(
+            platform=platform,
+            session_key=session_key,
+            obsolete_session_id=obsolete_session_id,
+        )
+        with self._lock:
+            stale_markers = [
+                marker
+                for marker, pending in self._pending_wakes.items()
+                if (
+                    pending.recipient_id == self._owner
+                    and pending.binding.recipient_id == self._owner
+                    and pending.binding.platform == platform
+                    and pending.binding.session_key == session_key
+                    and pending.binding.session_id == obsolete_session_id
+                )
+            ]
+            for marker in stale_markers:
+                self._pending_wakes.pop(marker, None)
+        return removed_bindings
+
+    def pending_wake_count(self) -> int:
+        with self._lock:
+            return len(self._pending_wakes)
+
+    def snapshot_events(self) -> tuple[dict[str, Any], ...]:
+        with self._lock:
+            return tuple(dict(item) for item in self._events)
+
+    def _record_event(
+        self,
+        event_kind: str,
+        reason: str,
+        *,
+        board_id: str | None = None,
+        task_id: str | None = None,
+        run_id: int | None = None,
+        handoff_id: str | None = None,
+        attempt_id: int | None = None,
+        attempt_number: int | None = None,
+    ) -> None:
+        entry = {
+            "event": event_kind,
+            "reason": reason,
+            "owner": self._owner,
+            "board": board_id,
+            "task": task_id,
+            "run": run_id,
+            "handoff_id": handoff_id,
+            "attempt_id": attempt_id,
+            "attempt_number": attempt_number,
+        }
+        with self._lock:
+            self._events.append(entry)
+            if len(self._events) > 512:
+                del self._events[:-512]
+
+    def _check_scope(self, *, check_session: bool) -> host_policy.ScopeCheckResult:
+        try:
+            return self._scope_checker(
+                self._scope,
+                at_register=False,
+                check_session=check_session,
+            )
+        except TypeError:
+            return self._scope_checker(self._scope)
+
+    def _verify_persisted_running_card(
+        self,
+        *,
+        board_id: str,
+        tenant_id: str,
+        task_id: str,
+        run_id: int,
+        binding: TrustedRecipientBinding,
+    ) -> tuple[card_predicate.CardSnapshot | None, str]:
+        try:
+            persisted = self._persisted_task_reader(board_id, tenant_id, task_id)
+        except Exception:
+            return (None, "persisted_task_unreadable")
+        if persisted is None:
+            return (None, "persisted_task_missing")
+        snap, created_by, persisted_session_id = persisted
+        if (
+            not isinstance(snap, card_predicate.CardSnapshot)
+            or snap.board_archived
+            or snap.board_identity != board_id
+            or snap.task.id != task_id
+            or snap.task.tenant != tenant_id
+            or (snap.tenant is not None and snap.tenant != tenant_id)
+        ):
+            return (None, "persisted_card_mismatch")
+        if snap.task.status != "running" or snap.task.current_run_id != run_id:
+            return (None, "persisted_run_changed")
+        if not _is_raw_nonempty_str(snap.task.assignee) or snap.task.assignee == self._owner:
+            return (None, "persisted_assignee_invalid")
+        if created_by != self._owner or created_by != binding.recipient_id:
+            return (None, "persisted_creator_mismatch")
+        if persisted_session_id != binding.session_id:
+            return (None, "persisted_session_mismatch")
+        return (snap, "ok")
+
+    def _validate_delivery_preconditions(
+        self,
+        *,
+        board_id: str,
+        tenant_id: str,
+        task_id: str,
+        run_id: int,
+        expected_sender: str | None = None,
+    ) -> tuple[TrustedRecipientBinding | None, str | None, str]:
+        if self._stop_predicate():
+            return (None, "driver_stopped", "transient_non_send")
+        binding = self._bindings.get(board_id, tenant_id, task_id)
+        if (
+            binding is None
+            or binding.recipient_id != self._owner
+            or binding.board_id != board_id
+            or binding.tenant_id != tenant_id
+            or binding.task_id != task_id
+        ):
+            return (None, "recipient_binding_missing", "route_unavailable")
+        if not watchdog.SAFE_TOKEN_RE.fullmatch(binding.platform):
+            return (None, "route_malformed", "route_unavailable")
+        if not self.is_platform_connected(binding.platform):
+            return (None, "destination_disconnected", "transient_non_send")
+
+        sres = self._check_scope(check_session=False)
+        if not sres.ok or sres.owner != self._owner:
+            return (None, sres.reason or "scope_failed", "route_unavailable")
+        if not _monitor_allowed(self._scope.ctx):
+            return (None, "gateway_injection_not_consented", "route_unavailable")
+
+        try:
+            guard_ok, guard_reason = self._dispatcher_guard()
+        except Exception:
+            guard_ok, guard_reason = (False, "dispatcher_guard_error")
+        if not guard_ok:
+            return (None, guard_reason, "transient_non_send")
+
+        try:
+            pol_res = self._policy_loader()
+        except Exception:
+            pol_res = None
+        if (
+            pol_res is None
+            or not pol_res.ok
+            or pol_res.policy is None
+            or pol_res.policy.owner != self._owner
+        ):
+            return (None, "policy_unavailable", "route_unavailable")
+        board_entry = pol_res.policy.find_board_entry(board_id, tenant_id)
+        if (
+            board_entry is None
+            or board_entry.board != board_id
+            or board_entry.tenant != tenant_id
+        ):
+            return (None, "policy_board_revoked", "route_unavailable")
+
+        snap, snap_reason = self._verify_persisted_running_card(
+            board_id=board_id,
+            tenant_id=tenant_id,
+            task_id=task_id,
+            run_id=run_id,
+            binding=binding,
+        )
+        if snap is None:
+            return (None, snap_reason, "route_unavailable")
+        if expected_sender is not None and snap.task.assignee != expected_sender:
+            return (None, "persisted_sender_mismatch", "route_unavailable")
+        if not callable(getattr(self._scope.ctx, "inject_message", None)):
+            return (None, "inject_message_unavailable", "route_unavailable")
+        return (binding, None, "ok")
+
+    def check_admissibility(self, item: handoff.ReplayedHandoff) -> str | None:
+        """Return None if this recipient may admit an attempt for `item`, else a truthful non-send reason."""
+        if item.recipient_id != self._owner:
+            return "recipient_mismatch"
+        binding, reason, _ = self._validate_delivery_preconditions(
+            board_id=item.board_id,
+            tenant_id=item.tenant_id,
+            task_id=item.task_id,
+            run_id=item.manual_run_id,
+            expected_sender=item.sender_id,
+        )
+        return None if binding is not None else (reason or "recipient_binding_missing")
+
+    def allow_immediate(self, item: handoff.ReplayedHandoff) -> bool:
+        if self._stop_predicate():
+            return False
+        if item.recipient_id != self._owner:
+            return False
+        binding = self._bindings.get(item.board_id, item.tenant_id, item.task_id)
+        if binding is None:
+            return False
+        if (
+            binding.recipient_id != self._owner
+            or binding.board_id != item.board_id
+            or binding.tenant_id != item.tenant_id
+            or binding.task_id != item.task_id
+        ):
+            return False
+        return self.is_platform_connected(binding.platform)
+
+    def resolve_route(
+        self,
+        expected_assignee: str,
+        board_identity: str,
+        tenant: str | None,
+        task_id: str,
+        run_id: int,
+    ) -> watchdog.VerifiedAssigneeRoute | None:
+        if self._stop_predicate():
+            return None
+        if (
+            not _is_raw_nonempty_str(expected_assignee)
+            or expected_assignee != self._owner
+            or not _is_raw_nonempty_str(board_identity)
+            or board_identity == "default"
+            or not _is_raw_nonempty_str(tenant)
+            or not _is_raw_nonempty_str(task_id)
+            or type(run_id) is not int
+            or run_id <= 0
+        ):
+            return None
+        binding = self._bindings.get(board_identity, tenant, task_id)
+        if (
+            binding is None
+            or binding.recipient_id != self._owner
+            or binding.board_id != board_identity
+            or binding.tenant_id != tenant
+            or binding.task_id != task_id
+        ):
+            self._record_event(
+                "route_unavailable",
+                "recipient_binding_missing",
+                board_id=board_identity,
+                task_id=task_id,
+                run_id=run_id,
+            )
+            return None
+        if not watchdog.SAFE_TOKEN_RE.fullmatch(binding.platform):
+            return None
+        return watchdog.VerifiedAssigneeRoute(
+            assignee_id=self._owner,
+            route_id=f"recipient-binding:{binding.platform}",
+            channel=binding.platform,
+            authority_verified=True,
+        )
+
+    def deliver(self, request: watchdog.DeliveryRequest) -> watchdog.DeliveryOutcome:
+        if request.kind != "h1_reminder":
+            return watchdog.DeliveryOutcome(
+                status="route_unavailable",
+                proven_non_send=True,
+                reason="unsupported_delivery_kind",
+                live_receipt=False,
+            )
+        if self._stop_predicate():
+            return watchdog.DeliveryOutcome(
+                status="transient_non_send",
+                proven_non_send=True,
+                reason="driver_stopped",
+                live_receipt=False,
+            )
+        if (
+            not _is_raw_nonempty_str(request.recipient_id)
+            or request.recipient_id != self._owner
+            or not _is_raw_nonempty_str(request.board_identity)
+            or request.board_identity == "default"
+            or not _is_raw_nonempty_str(request.tenant)
+            or not _is_raw_nonempty_str(request.task_id)
+            or type(request.run_id) is not int
+            or request.run_id <= 0
+            or not _is_raw_nonempty_str(request.handoff_id)
+            or type(request.attempt_id) is not int
+            or request.attempt_id <= 0
+            or type(request.attempt_number) is not int
+            or request.attempt_number <= 0
+            or not _is_raw_nonempty_str(request.send_nonce)
+        ):
+            return watchdog.DeliveryOutcome(
+                status="route_unavailable",
+                proven_non_send=True,
+                reason="invalid_delivery_request",
+                live_receipt=False,
+            )
+
+        board_id = request.board_identity
+        tenant_id = request.tenant
+        task_id = request.task_id
+        run_id = request.run_id
+        handoff_id = request.handoff_id
+        attempt_id = request.attempt_id
+        attempt_number = request.attempt_number
+
+        binding, pre_reason, pre_status = self._validate_delivery_preconditions(
+            board_id=board_id,
+            tenant_id=tenant_id,
+            task_id=task_id,
+            run_id=run_id,
+        )
+        if binding is None:
+            reason = pre_reason or "recipient_binding_missing"
+            outcome = watchdog.DeliveryOutcome(
+                status=pre_status,
+                proven_non_send=True,
+                reason=reason,
+                live_receipt=False,
+            )
+            if reason != "driver_stopped" and not self._stop_predicate():
+                self._persist_producer_outcome(request, outcome)
+            self._record_event(
+                "non_send",
+                reason,
+                board_id=board_id,
+                task_id=task_id,
+                run_id=run_id,
+                handoff_id=handoff_id,
+                attempt_id=attempt_id,
+                attempt_number=attempt_number,
+            )
+            return outcome
+
+        raw_now = self._clock()
+        if not _is_positive_finite(raw_now):
+            return watchdog.DeliveryOutcome(
+                status="transient_non_send",
+                proven_non_send=True,
+                reason="invalid_clock",
+                live_receipt=False,
+            )
+
+        inject_fn = getattr(self._scope.ctx, "inject_message", None)
+        assert callable(inject_fn)
+
+        wake_nonce = secrets.token_hex(16)
+        wake_marker = f"{HANDOFF_WAKE_PREFIX}{wake_nonce}"
+        wake = _PendingHandoffWake(
+            recipient_id=self._owner,
+            board_id=board_id,
+            tenant_id=tenant_id,
+            task_id=task_id,
+            run_id=run_id,
+            handoff_id=handoff_id,
+            attempt_id=attempt_id,
+            attempt_number=attempt_number,
+            binding=binding,
+        )
+        binding_invalidated = False
+        with self._lock:
+            if self._stop_predicate():
+                return watchdog.DeliveryOutcome(
+                    status="transient_non_send",
+                    proven_non_send=True,
+                    reason="driver_stopped",
+                    live_receipt=False,
+                )
+            if self._bindings.get(board_id, tenant_id, task_id) != binding:
+                binding_invalidated = True
+            else:
+                while len(self._pending_wakes) >= self._max_pending_wakes:
+                    oldest = next(iter(self._pending_wakes))
+                    self._pending_wakes.pop(oldest, None)
+                self._pending_wakes[wake_marker] = wake
+
+        if binding_invalidated:
+            outcome = watchdog.DeliveryOutcome(
+                status="route_unavailable",
+                proven_non_send=True,
+                reason="recipient_binding_missing",
+                live_receipt=False,
+            )
+            if not self._stop_predicate():
+                self._persist_producer_outcome(
+                    request, outcome, fallback_now=float(raw_now)
+                )
+            self._record_event(
+                "non_send",
+                "recipient_binding_missing",
+                board_id=board_id,
+                task_id=task_id,
+                run_id=run_id,
+                handoff_id=handoff_id,
+                attempt_id=attempt_id,
+                attempt_number=attempt_number,
+            )
+            return outcome
+
+        try:
+            accepted = inject_fn(wake_marker, session_key=binding.session_key)
+        except Exception as exc:
+            with self._lock:
+                self._pending_wakes.pop(wake_marker, None)
+            reason = f"inject_exception:{type(exc).__name__}"
+            outcome = watchdog.DeliveryOutcome(
+                status="unknown",
+                proven_non_send=False,
+                reason=reason,
+                live_receipt=False,
+            )
+            self._persist_producer_outcome(
+                request, outcome, fallback_now=float(raw_now)
+            )
+            self._record_event(
+                "submit_unknown",
+                reason,
+                board_id=board_id,
+                task_id=task_id,
+                run_id=run_id,
+                handoff_id=handoff_id,
+                attempt_id=attempt_id,
+                attempt_number=attempt_number,
+            )
+            return outcome
+
+        if accepted is not True:
+            with self._lock:
+                self._pending_wakes.pop(wake_marker, None)
+            reason = "inject_returned_false" if accepted is False else "inject_non_bool"
+            outcome = watchdog.DeliveryOutcome(
+                status="unknown",
+                proven_non_send=False,
+                reason=reason,
+                live_receipt=False,
+            )
+            self._persist_producer_outcome(
+                request, outcome, fallback_now=float(raw_now)
+            )
+            self._record_event(
+                "submit_unknown",
+                reason,
+                board_id=board_id,
+                task_id=task_id,
+                run_id=run_id,
+                handoff_id=handoff_id,
+                attempt_id=attempt_id,
+                attempt_number=attempt_number,
+            )
+            return outcome
+
+        outcome = watchdog.DeliveryOutcome(
+            status="accepted",
+            receipt_id=f"handoff-wake:{wake_nonce}",
+            send_nonce=request.send_nonce,
+            proven_non_send=False,
+            reason="recipient_wake_submitted",
+            live_receipt=False,
+        )
+        self._persist_producer_outcome(
+            request, outcome, fallback_now=float(raw_now)
+        )
+        self._record_event(
+            "submitted",
+            "recipient_wake_submitted",
+            board_id=board_id,
+            task_id=task_id,
+            run_id=run_id,
+            handoff_id=handoff_id,
+            attempt_id=attempt_id,
+            attempt_number=attempt_number,
+        )
+        return outcome
+
+    def _read_exact_pending_handoff(
+        self,
+        *,
+        wake: _PendingHandoffWake,
+        expected_sender: str,
+    ) -> handoff.ReplayedHandoff | None:
+        held_store = (
+            self._held_activity_accessor(wake.board_id)
+            if self._held_activity_accessor is not None
+            else None
+        )
+        transient_store: host_store.BoardStore | None = None
+        activity_store = held_store
+        try:
+            if activity_store is None:
+                transient_store = self._open_board_store(
+                    wake.board_id,
+                    open_ledger=False,
+                    open_activity=True,
+                    open_receiver=False,
+                )
+                transient_store.check_board_identity()
+                activity_store = transient_store.activity_store
+            if activity_store is None:
+                return None
+
+            task_snap = activity_store.get_task_snapshot(
+                board_id=wake.board_id,
+                tenant_id=wake.tenant_id,
+                task_id=wake.task_id,
+            )
+            if (
+                task_snap is None
+                or task_snap.status != "running"
+                or task_snap.current_manual_run_id != wake.run_id
+                or task_snap.owner_id != expected_sender
+                or task_snap.hold_reason
+            ):
+                return None
+
+            svc = handoff.OfflineHandoffService(
+                activity_store,
+                _ClockAdapter(self._clock),
+            )
+            recip_ctx = handoff.PrincipalContext(
+                principal_id=self._owner,
+                scope=handoff.Scope(
+                    board_id=wake.board_id,
+                    tenant_id=wake.tenant_id,
+                    task_id=wake.task_id,
+                    manual_run_id=wake.run_id,
+                ),
+                persona_id=None,
+            )
+            replayed = svc.get_handoff(recip_ctx, wake.handoff_id)
+            if (
+                replayed.acked
+                or replayed.handoff_id != wake.handoff_id
+                or replayed.board_id != wake.board_id
+                or replayed.tenant_id != wake.tenant_id
+                or replayed.task_id != wake.task_id
+                or replayed.manual_run_id != wake.run_id
+                or replayed.recipient_id != self._owner
+                or replayed.sender_id != expected_sender
+            ):
+                return None
+            return replayed
+        except Exception:
+            return None
+        finally:
+            if transient_store is not None:
+                try:
+                    transient_store.close()
+                except Exception:
+                    pass
+
+    def on_pre_llm_call(self, **kwargs: Any) -> dict[str, str] | None:
+        user_message = kwargs.get("user_message")
+        if type(user_message) is not str or not user_message.startswith(HANDOFF_WAKE_PREFIX):
+            return None
+
+        with self._lock:
+            wake = self._pending_wakes.pop(user_message, None)
+        if wake is None:
+            self._record_event("withheld", "unknown_or_replayed_wake")
+            return None
+
+        def _withhold(reason: str) -> None:
+            self._record_event(
+                "withheld",
+                reason,
+                board_id=wake.board_id,
+                task_id=wake.task_id,
+                run_id=wake.run_id,
+                handoff_id=wake.handoff_id,
+                attempt_id=wake.attempt_id,
+                attempt_number=wake.attempt_number,
+            )
+
+        if self._stop_predicate():
+            _withhold("driver_stopped")
+            return None
+
+        sres = self._check_scope(check_session=True)
+        if (
+            not sres.ok
+            or sres.owner != self._owner
+            or self._owner != wake.recipient_id
+            or wake.binding.recipient_id != self._owner
+        ):
+            _withhold(sres.reason or "scope_failed")
+            return None
+
+        if not _monitor_allowed(self._scope.ctx):
+            _withhold("gateway_injection_not_consented")
+            return None
+
+        try:
+            guard_ok, guard_reason = self._dispatcher_guard()
+        except Exception:
+            guard_ok, guard_reason = (False, "dispatcher_guard_error")
+        if not guard_ok:
+            _withhold(guard_reason)
+            return None
+
+        try:
+            pol_res = self._policy_loader()
+        except Exception:
+            pol_res = None
+        if (
+            pol_res is None
+            or not pol_res.ok
+            or pol_res.policy is None
+            or pol_res.policy.owner != self._owner
+        ):
+            _withhold("policy_unavailable")
+            return None
+        board_entry = pol_res.policy.find_board_entry(wake.board_id, wake.tenant_id)
+        if (
+            board_entry is None
+            or board_entry.board != wake.board_id
+            or board_entry.tenant != wake.tenant_id
+        ):
+            _withhold("policy_board_revoked")
+            return None
+
+        try:
+            live_key, live_platform, live_session_id, live_profile = (
+                self._session_context_reader()
+            )
+        except Exception:
+            _withhold("session_context_error")
+            return None
+        if (
+            not _is_raw_nonempty_str(live_key)
+            or not _is_raw_nonempty_str(live_platform)
+            or not _is_raw_nonempty_str(live_session_id)
+            or not _is_raw_nonempty_str(live_profile)
+            or live_profile != self._owner
+            or live_key != wake.binding.session_key
+            or live_platform != wake.binding.platform
+        ):
+            _withhold("session_context_mismatch")
+            return None
+
+        hook_session_id = kwargs.get("session_id")
+        hook_platform = kwargs.get("platform")
+        agent = kwargs.get("agent")
+        if live_session_id != wake.binding.session_id:
+            hook_matches_live = (
+                type(hook_session_id) is str
+                and hook_session_id == live_session_id
+                and type(hook_platform) is str
+                and hook_platform == live_platform
+                and (
+                    agent is None
+                    or (
+                        getattr(agent, "session_id", None) == live_session_id
+                        and getattr(agent, "platform", None) == live_platform
+                    )
+                )
+            )
+            if hook_matches_live:
+                self._invalidate_obsolete_generation(
+                    platform=wake.binding.platform,
+                    session_key=wake.binding.session_key,
+                    obsolete_session_id=wake.binding.session_id,
+                )
+                _withhold("session_generation_mismatch")
+            else:
+                _withhold("session_context_mismatch")
+            return None
+
+        if (
+            type(hook_session_id) is not str
+            or hook_session_id != wake.binding.session_id
+            or type(hook_platform) is not str
+            or hook_platform != wake.binding.platform
+        ):
+            _withhold("agent_mismatch")
+            return None
+
+        if agent is not None:
+            agent_sid = getattr(agent, "session_id", None)
+            agent_plat = getattr(agent, "platform", None)
+            if (
+                type(agent_sid) is not str
+                or agent_sid != wake.binding.session_id
+                or type(agent_plat) is not str
+                or agent_plat != wake.binding.platform
+            ):
+                _withhold("agent_mismatch")
+                return None
+
+        cur_binding = self._bindings.get(wake.board_id, wake.tenant_id, wake.task_id)
+        if cur_binding is None or cur_binding != wake.binding:
+            _withhold("binding_changed_or_cleared")
+            return None
+
+        snap, snap_reason = self._verify_persisted_running_card(
+            board_id=wake.board_id,
+            tenant_id=wake.tenant_id,
+            task_id=wake.task_id,
+            run_id=wake.run_id,
+            binding=wake.binding,
+        )
+        if snap is None:
+            _withhold(snap_reason)
+            return None
+
+        raw_now = self._clock()
+        if not _is_positive_finite(raw_now):
+            _withhold("invalid_clock")
+            return None
+        eval_snap = _with_tenant(snap, wake.tenant_id)
+        if (
+            _extract_hold_reason(
+                eval_snap,
+                now_ts=float(raw_now),
+                approved_scopes=frozenset(pol_res.policy.approved_scopes()),
+            )
+            is not None
+        ):
+            _withhold("card_on_hold")
+            return None
+
+        assert _is_raw_nonempty_str(snap.task.assignee)
+        replayed = self._read_exact_pending_handoff(
+            wake=wake,
+            expected_sender=snap.task.assignee,
+        )
+        if replayed is None:
+            _withhold("pending_handoff_unavailable")
+            return None
+
+        try:
+            prompt = watchdog.build_safe_h1_reminder_prompt(
+                board_identity=replayed.board_id,
+                task_id=replayed.task_id,
+                run_id=replayed.manual_run_id,
+                handoff_id=replayed.handoff_id,
+                recipient_id=replayed.recipient_id,
+                report_kind=replayed.report_kind,
+                sender_id=replayed.sender_id,
+                summary=replayed.summary,
+                completed=replayed.completed,
+                remaining=replayed.remaining,
+                next_action=replayed.next_action,
+                artifacts=replayed.artifacts,
+            )
+        except Exception:
+            _withhold("prompt_build_failed")
+            return None
+
+        self._record_event(
+            "receipt_released",
+            "ok",
+            board_id=replayed.board_id,
+            task_id=replayed.task_id,
+            run_id=replayed.manual_run_id,
+            handoff_id=replayed.handoff_id,
+            attempt_id=wake.attempt_id,
+            attempt_number=wake.attempt_number,
+        )
+        return {"context": prompt}
 
 
 @dataclass(frozen=True)
@@ -1771,6 +3524,8 @@ class HostDriverRegistration:
     unload: Callable[[], Any] | None = None
     delivery: host_delivery.HostDelivery | None = None
     tool_runtime: watchdog.OfflineH1Runtime | None = None
+    recipient_bindings: RecipientBindingRegistry | None = None
+    recipient_handoff: RecipientHandoffCoordinator | None = None
 
 
 class _TransientBoardActivityStore:
@@ -1950,19 +3705,7 @@ def build_host_tool_runtime(
             if (type(snap.task.claim_lock) is str and snap.task.claim_lock.strip())
             else None
         )
-        eval_snap = (
-            snap
-            if snap.tenant == tenant
-            else card_predicate.CardSnapshot(
-                board_identity=snap.board_identity,
-                tenant=tenant,
-                task=snap.task,
-                runs=snap.runs,
-                comments=snap.comments,
-                unsatisfied_parents=snap.unsatisfied_parents,
-                board_archived=snap.board_archived,
-            )
-        )
+        eval_snap = _with_tenant(snap, tenant)
         hold_reason = _extract_hold_reason(
             eval_snap,
             now_ts=now_ts,
@@ -2186,7 +3929,7 @@ def build_host_tool_runtime(
             bound_write_preparer=_make_bound_write_preparer,
             verified_inspection_consumer=verified_inspection_consumer,
         )
-        runtime._enable_immediate_route_unavailable()
+        runtime._enable_deferred_immediate_delivery()
     return runtime
 
 
@@ -2260,8 +4003,29 @@ def wire_host_driver(ctx: Any) -> HostDriverRegistration:
         if not engine_ref:
             return None
         st = engine_ref[0]._held_boards.get(slug)
-        return None if st is None else st.board_store.activity_store
+        if st is None or getattr(st.board_store, "_closed", False):
+            return None
+        return st.board_store.activity_store
 
+    def _read_engine_clock() -> int | float:
+        if engine_ref:
+            return engine_ref[0]._clock()
+        return time.time()
+
+    recipient_bindings = RecipientBindingRegistry(
+        scope=scope,
+        owner=owner,
+        stop_predicate=_engine_stopped,
+        clock=_read_engine_clock,
+    )
+    recipient_handoff = RecipientHandoffCoordinator(
+        scope=scope,
+        owner=owner,
+        bindings=recipient_bindings,
+        stop_predicate=_engine_stopped,
+        held_activity_accessor=_held_activity_for,
+        clock=_read_engine_clock,
+    )
     delivery = host_delivery.HostDelivery(
         scope=scope,
         self_delivery=policy.self_delivery,
@@ -2275,9 +4039,16 @@ def wire_host_driver(ctx: Any) -> HostDriverRegistration:
         route_resolver=delivery.resolve_route if delivery else None,
         delivery_sink=delivery.deliver if delivery else None,
         delivery_records_provider=delivery.drain_board_deliveries if delivery else None,
+        recipient_handoff=recipient_handoff,
     )
     engine_ref.append(engine)
-    driver = HostAsyncDriver(engine=engine, scope=scope)
+    driver = HostAsyncDriver(
+        engine=engine,
+        scope=scope,
+        recipient_handoff=recipient_handoff,
+    )
+    recipient_bindings.set_on_binding_added(driver.notify_recipient_binding)
+    recipient_handoff.set_adapters_ref(driver._adapters)
 
     def _kmw_platform_factory(native: Any, adapter: Any, *, connected_platform: str | None = None) -> None:
         del native
@@ -2303,7 +4074,9 @@ def wire_host_driver(ctx: Any) -> HostDriverRegistration:
             return
         driver._adapters[connected_platform] = adapter
         delivery._adapters = driver._adapters
+        recipient_handoff.set_adapters_ref(driver._adapters)
         if driver.task is not None:
+            driver.notify_recipient_binding()
             return
         coro = driver.run(adapter)
         try:
@@ -2320,6 +4093,8 @@ def wire_host_driver(ctx: Any) -> HostDriverRegistration:
         driver.attach_task(task)
 
     def host_unload() -> None:
+        recipient_handoff.clear()
+        recipient_bindings.clear()
         driver.unload()
 
     # Host connect callbacks are registered by name, not by wildcard. Include
@@ -2334,7 +4109,9 @@ def wire_host_driver(ctx: Any) -> HostDriverRegistration:
     register_hook = getattr(ctx, "register_hook", None)
     if delivery is not None and callable(register_hook):
         register_hook("pre_llm_call", delivery.on_pre_llm_call)
+        register_hook("pre_llm_call", recipient_handoff.on_pre_llm_call)
         register_hook("post_llm_call", delivery.on_post_llm_call)
+        register_hook("post_tool_call", recipient_bindings.on_post_tool_call)
     elif delivery is not None:
         logger.warning(
             "Host driver context lacks register_hook; delivery hooks not registered for owner=%s",
@@ -2356,4 +4133,6 @@ def wire_host_driver(ctx: Any) -> HostDriverRegistration:
         unload=host_unload,
         delivery=delivery,
         tool_runtime=tool_runtime,
+        recipient_bindings=recipient_bindings,
+        recipient_handoff=recipient_handoff,
     )
